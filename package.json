@@ -1,6 +1,6 @@
 {
     "name": "@nonanium/ui",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "license": "SEE LICENSE IN LICENSE",
     "type": "module",
     "main": "./dist/index.js",
@@ -132,7 +132,6 @@
         "@codemirror/language": "^6.12.4",
         "@codemirror/state": "^6.7.1",
         "@codemirror/view": "^6.43.8",
-        "@excalidraw/excalidraw": "^0.18.1",
         "@shikijs/langs": "^4.4.2",
         "@tanstack/react-virtual": "^3.14.21",
         "@tauri-apps/api": "^2.11.1",
@@ -167,9 +166,16 @@
     },
     "peerDependencies": {
         "react": "^19.2.7",
-        "react-dom": "^19.2.7"
+        "react-dom": "^19.2.7",
+        "@excalidraw/excalidraw": "^0.18.1"
+    },
+    "peerDependenciesMeta": {
+        "@excalidraw/excalidraw": {
+            "optional": true
+        }
     },
     "devDependencies": {
+        "@excalidraw/excalidraw": "^0.18.1",
         "@tailwindcss/cli": "^4.3.3",
         "@types/hast": "^3.0.5",
         "@types/mdast": "^4.0.4",
