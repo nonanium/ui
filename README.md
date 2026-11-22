@@ -4,6 +4,8 @@
 pnpm install https://github.com/nonanium/ui/releases/latest/download/nonanium-ui.tgz
 ```
 
+To use `@nonanium/ui/excalidraw`, also install its optional peer dependency `@excalidraw/excalidraw`.
+
 ## Free-form graphs
 
 Use `Canvas` from `@nonanium/ui/canvas` for graphs that don't compile. See the [interactive example](apps/showcase/src/CanvasShowcase.tsx). Route keeps its own typed connections and cycle checks.
