@@ -6,12 +6,24 @@ import { Button } from "./button";
 import { XIcon } from "lucide-react";
 import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back";
 import { dialogRecipes } from "./control-variants";
+import {
+  MobileDrawerContext,
+  MobileDrawerHandle,
+  mobileDrawerRecipes,
+  useMobileDrawer,
+} from "./mobile-drawer";
 
-function Dialog({ ...props }: DialogPrimitive.Root.Props) {
+function Dialog({
+  mobileDrawer,
+  ...props
+}: DialogPrimitive.Root.Props & { mobileDrawer?: boolean }) {
+  const drawer = useMobileDrawer(mobileDrawer);
   const { overlay, ...backProps } = useOverlayRoot(props);
   return (
     <OverlayContext value={overlay}>
-      <DialogPrimitive.Root data-slot="dialog" {...props} {...backProps} />
+      <MobileDrawerContext value={drawer}>
+        <DialogPrimitive.Root data-slot="dialog" {...props} {...backProps} />
+      </MobileDrawerContext>
     </OverlayContext>
   );
 }
@@ -55,17 +67,26 @@ function DialogContent({
   showCloseButton?: boolean;
   portalProps?: DialogPrimitive.Portal.Props;
 }) {
+  const drawer = React.useContext(MobileDrawerContext);
+
   return (
     <DialogPortal {...portalProps}>
       <DialogOverlay />
       <DialogPrimitive.Popup
         data-slot="dialog-content"
+        data-drawer={drawer || undefined}
         className={cn(
-          "fixed top-[calc((100dvh+max(1rem,var(--ui-safe-area-top))-max(1rem,var(--ui-safe-area-bottom)))/2)] left-[calc((100%+max(1rem,var(--ui-safe-area-left))-max(1rem,var(--ui-safe-area-right)))/2)] z-50 grid w-[calc(100%-max(1rem,var(--ui-safe-area-left))-max(1rem,var(--ui-safe-area-right)))] max-h-[calc(100dvh-max(1rem,var(--ui-safe-area-top))-max(1rem,var(--ui-safe-area-bottom)))] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-xl border-0! bg-popover bg-none! p-4 text-sm text-popover-foreground duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          drawer
+            ? cn(
+                mobileDrawerRecipes.popup,
+                "fixed right-(--ui-safe-area-right) bottom-0 left-(--ui-safe-area-left) z-50 grid w-auto! gap-4 px-4 pb-[calc(1rem+var(--ui-safe-area-bottom))] text-sm",
+              )
+            : "fixed top-[calc((100dvh+max(1rem,var(--ui-safe-area-top))-max(1rem,var(--ui-safe-area-bottom)))/2)] left-[calc((100%+max(1rem,var(--ui-safe-area-left))-max(1rem,var(--ui-safe-area-right)))/2)] z-50 grid w-[calc(100%-max(1rem,var(--ui-safe-area-left))-max(1rem,var(--ui-safe-area-right)))] max-h-[calc(100dvh-max(1rem,var(--ui-safe-area-top))-max(1rem,var(--ui-safe-area-bottom)))] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-xl border-0! bg-popover bg-none! p-4 text-sm text-popover-foreground duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className,
         )}
         {...props}
       >
+        {drawer && <MobileDrawerHandle />}
         {children}
         {showCloseButton && (
           <DialogPrimitive.Close
@@ -73,7 +94,7 @@ function DialogContent({
             render={
               <Button
                 variant="ghost"
-                className="absolute top-2 right-2"
+                className="absolute top-2 right-2 z-20"
                 size="icon-sm"
               />
             }

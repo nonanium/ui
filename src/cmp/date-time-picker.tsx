@@ -242,7 +242,7 @@ export function DateTimePicker({
         }).format(calendarDate(value.date))}
         , {value.time}
       </PopoverTrigger>
-      <PopoverContent className="max-h-(--available-height) w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
+      <PopoverContent className="max-h-(--available-height) w-80 data-drawer:max-h-[80dvh] max-w-[calc(100vw-2rem)] overflow-y-auto">
         <PopoverTitle>Date and time</PopoverTitle>
         <Calendar
           value={value.date}

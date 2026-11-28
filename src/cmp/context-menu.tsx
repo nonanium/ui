@@ -7,16 +7,29 @@ import { cn } from "../lib/utils";
 import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back";
 import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area";
 import { ChevronRightIcon, CheckIcon } from "lucide-react";
+import {
+  MobileDrawerContext,
+  MobileDrawerHandle,
+  MobileDrawerInset,
+  mobileDrawerRecipes,
+  useMobileDrawer,
+} from "./mobile-drawer";
 
-function ContextMenu({ ...props }: ContextMenuPrimitive.Root.Props) {
+function ContextMenu({
+  mobileDrawer,
+  ...props
+}: ContextMenuPrimitive.Root.Props & { mobileDrawer?: boolean }) {
+  const drawer = useMobileDrawer(mobileDrawer);
   const { overlay, ...backProps } = useOverlayRoot(props);
   return (
     <OverlayContext value={overlay}>
-      <ContextMenuPrimitive.Root
-        data-slot="context-menu"
-        {...props}
-        {...backProps}
-      />
+      <MobileDrawerContext value={drawer}>
+        <ContextMenuPrimitive.Root
+          data-slot="context-menu"
+          {...props}
+          {...backProps}
+        />
+      </MobileDrawerContext>
     </OverlayContext>
   );
 }
@@ -42,6 +55,7 @@ function ContextMenuTrigger({
 
 function ContextMenuContent({
   className,
+  children,
   align = "start",
   alignOffset = 4,
   side = "right",
@@ -54,11 +68,20 @@ function ContextMenuContent({
     "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding"
   >) {
   const safeAreaCollisionPadding = useSafeAreaCollisionPadding();
+  const drawer = React.useContext(MobileDrawerContext);
 
   return (
     <ContextMenuPrimitive.Portal>
+      {drawer && (
+        <ContextMenuPrimitive.Backdrop
+          className={mobileDrawerRecipes.backdrop}
+        />
+      )}
       <ContextMenuPrimitive.Positioner
-        className="isolate z-50 outline-none"
+        className={cn(
+          "isolate z-50 outline-none",
+          drawer && mobileDrawerRecipes.positioner,
+        )}
         align={align}
         alignOffset={alignOffset}
         side={side}
@@ -67,12 +90,22 @@ function ContextMenuContent({
       >
         <ContextMenuPrimitive.Popup
           data-slot="context-menu-content"
+          data-drawer={drawer || undefined}
           className={cn(
-            "z-50 max-h-(--available-height) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-md duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+            drawer
+              ? cn(
+                  mobileDrawerRecipes.popup,
+                  "z-50 px-2 pb-2 [&_[role^=menuitem]]:py-2",
+                )
+              : "z-50 max-h-(--available-height) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-md duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
             className,
           )}
           {...props}
-        />
+        >
+          {drawer && <MobileDrawerHandle />}
+          {children}
+          {drawer && <MobileDrawerInset />}
+        </ContextMenuPrimitive.Popup>
       </ContextMenuPrimitive.Positioner>
     </ContextMenuPrimitive.Portal>
   );

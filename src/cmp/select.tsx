@@ -10,30 +10,42 @@ import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area";
 import { controlVariantClasses, selectMenuRecipes } from "./control-variants";
 import { OverlayContext, useListboxBack } from "../hooks/use-overlay-back";
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react";
+import {
+  MobileDrawerContext,
+  MobileDrawerHandle,
+  MobileDrawerInset,
+  mobileDrawerRecipes,
+  useMobileDrawer,
+} from "./mobile-drawer";
 
 function Select<Value, Multiple extends boolean | undefined = false>({
   sound,
+  mobileDrawer,
   ...props
-}: SelectPrimitive.Root.Props<Value, Multiple> & SoundProps) {
+}: SelectPrimitive.Root.Props<Value, Multiple> &
+  SoundProps & { mobileDrawer?: boolean }) {
+  const drawer = useMobileDrawer(mobileDrawer);
   const { overlay, open, setOpen } = useListboxBack(props);
   const play = useInteractionSound("select", sound);
   return (
     <OverlayContext value={overlay}>
-      <SelectPrimitive.Root
-        {...props}
-        open={open}
-        onOpenChange={(next, details) => {
-          props.onOpenChange?.(next, details);
-          if (!details.isCanceled) {
-            setOpen(next);
-            if (next && details.reason !== "none") play("press");
-          }
-        }}
-        onValueChange={(value, details) => {
-          props.onValueChange?.(value, details);
-          if (!details.isCanceled && details.reason !== "none") play("snap");
-        }}
-      />
+      <MobileDrawerContext value={drawer}>
+        <SelectPrimitive.Root
+          {...props}
+          open={open}
+          onOpenChange={(next, details) => {
+            props.onOpenChange?.(next, details);
+            if (!details.isCanceled) {
+              setOpen(next);
+              if (next && details.reason !== "none") play("press");
+            }
+          }}
+          onValueChange={(value, details) => {
+            props.onValueChange?.(value, details);
+            if (!details.isCanceled && details.reason !== "none") play("snap");
+          }}
+        />
+      </MobileDrawerContext>
     </OverlayContext>
   );
 }
@@ -114,31 +126,43 @@ function SelectContent({
     | "collisionPadding"
   >) {
   const safeAreaCollisionPadding = useSafeAreaCollisionPadding();
+  const drawer = React.useContext(MobileDrawerContext);
 
   return (
     <SelectPrimitive.Portal>
+      {drawer && (
+        <SelectPrimitive.Backdrop className={mobileDrawerRecipes.backdrop} />
+      )}
       <SelectPrimitive.Positioner
         side={side}
         sideOffset={sideOffset}
         align={align}
         alignOffset={alignOffset}
-        alignItemWithTrigger={alignItemWithTrigger}
+        alignItemWithTrigger={!drawer && alignItemWithTrigger}
         collisionPadding={collisionPadding ?? safeAreaCollisionPadding}
-        className="isolate z-50"
+        className={cn("isolate z-50", drawer && mobileDrawerRecipes.positioner)}
       >
         <SelectPrimitive.Popup
           data-slot="select-content"
-          data-align-trigger={alignItemWithTrigger}
+          data-align-trigger={!drawer && alignItemWithTrigger}
+          data-drawer={drawer || undefined}
           className={cn(
-            selectMenuRecipes.popup,
-            "p-1 relative isolate z-50 max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! text-popover-foreground shadow-md duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+            drawer
+              ? cn(
+                  mobileDrawerRecipes.popup,
+                  "relative isolate z-50 px-2 pb-2 [&_[role=option]]:py-2",
+                )
+              : cn(
+                  selectMenuRecipes.popup,
+                  "p-1 relative isolate z-50 max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! text-popover-foreground shadow-md duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+                ),
             className,
           )}
           {...props}
         >
-          <SelectScrollUpButton />
+          {drawer ? <MobileDrawerHandle /> : <SelectScrollUpButton />}
           <SelectPrimitive.List>{children}</SelectPrimitive.List>
-          <SelectScrollDownButton />
+          {drawer ? <MobileDrawerInset /> : <SelectScrollDownButton />}
         </SelectPrimitive.Popup>
       </SelectPrimitive.Positioner>
     </SelectPrimitive.Portal>

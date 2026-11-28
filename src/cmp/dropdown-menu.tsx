@@ -6,12 +6,29 @@ import { selectMenuRecipes } from "./control-variants";
 import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back";
 import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area";
 import { ChevronRightIcon, CheckIcon } from "lucide-react";
+import {
+  MobileDrawerContext,
+  MobileDrawerHandle,
+  MobileDrawerInset,
+  mobileDrawerRecipes,
+  useMobileDrawer,
+} from "./mobile-drawer";
 
-function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
+function DropdownMenu({
+  mobileDrawer,
+  ...props
+}: MenuPrimitive.Root.Props & { mobileDrawer?: boolean }) {
+  const drawer = useMobileDrawer(mobileDrawer);
   const { overlay, ...backProps } = useOverlayRoot(props);
   return (
     <OverlayContext value={overlay}>
-      <MenuPrimitive.Root data-slot="dropdown-menu" {...props} {...backProps} />
+      <MobileDrawerContext value={drawer}>
+        <MenuPrimitive.Root
+          data-slot="dropdown-menu"
+          {...props}
+          {...backProps}
+        />
+      </MobileDrawerContext>
     </OverlayContext>
   );
 }
@@ -31,6 +48,7 @@ function DropdownMenuContent({
   sideOffset = 4,
   collisionPadding,
   className,
+  children,
   ...props
 }: MenuPrimitive.Popup.Props &
   Pick<
@@ -38,11 +56,18 @@ function DropdownMenuContent({
     "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding"
   >) {
   const safeAreaCollisionPadding = useSafeAreaCollisionPadding();
+  const drawer = React.useContext(MobileDrawerContext);
 
   return (
     <MenuPrimitive.Portal>
+      {drawer && (
+        <MenuPrimitive.Backdrop className={mobileDrawerRecipes.backdrop} />
+      )}
       <MenuPrimitive.Positioner
-        className="isolate z-50 outline-none"
+        className={cn(
+          "isolate z-50 outline-none",
+          drawer && mobileDrawerRecipes.positioner,
+        )}
         align={align}
         alignOffset={alignOffset}
         side={side}
@@ -51,13 +76,25 @@ function DropdownMenuContent({
       >
         <MenuPrimitive.Popup
           data-slot="dropdown-menu-content"
+          data-drawer={drawer || undefined}
           className={cn(
-            selectMenuRecipes.popup,
-            "z-50 max-h-(--available-height) w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-md ring-0! duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95",
+            drawer
+              ? cn(
+                  mobileDrawerRecipes.popup,
+                  "z-50 px-2 pb-2 [&_[role^=menuitem]]:py-2",
+                )
+              : cn(
+                  selectMenuRecipes.popup,
+                  "z-50 max-h-(--available-height) w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-md ring-0! duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95",
+                ),
             className,
           )}
           {...props}
-        />
+        >
+          {drawer && <MobileDrawerHandle />}
+          {children}
+          {drawer && <MobileDrawerInset />}
+        </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
   );
@@ -156,11 +193,13 @@ function DropdownMenuSubContent({
   className,
   ...props
 }: React.ComponentProps<typeof DropdownMenuContent>) {
+  const drawer = React.useContext(MobileDrawerContext);
   return (
     <DropdownMenuContent
       data-slot="dropdown-menu-sub-content"
       className={cn(
-        "w-auto min-w-[96px] rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-lg duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+        !drawer &&
+          "w-auto min-w-[96px] rounded-lg border-0! bg-popover bg-none! p-1 text-popover-foreground shadow-lg duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
         className,
       )}
       align={align}

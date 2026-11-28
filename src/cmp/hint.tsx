@@ -8,6 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "./popover";
 function Hint({ onOpenChange, ...props }: ComponentProps<typeof Popover>) {
   return (
     <Popover
+      mobileDrawer={false}
       {...props}
       onOpenChange={(open, details) => {
         if (
