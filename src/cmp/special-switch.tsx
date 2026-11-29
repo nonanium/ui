@@ -30,14 +30,16 @@ function SpecialSwitch<Value extends string>({
         className,
       )}
     >
-      <div
-        data-slot="special-switch-indicator"
-        className="absolute top-1 bottom-1 rounded-4xl bg-input shadow-sm transition-all"
-        style={{
-          left: selectedIndex === 1 ? "50%" : "0.25rem",
-          width: "calc(50% - 0.25rem)",
-        }}
-      />
+      <div className="pointer-events-none absolute inset-0 overflow-clip rounded-4xl">
+        <div
+          data-slot="special-switch-indicator"
+          className="absolute top-1 bottom-1 rounded-4xl bg-input shadow-sm"
+          style={{
+            left: selectedIndex === 1 ? "50%" : "0.25rem",
+            width: "calc(50% - 0.25rem)",
+          }}
+        />
+      </div>
       {options.map((option) => (
         <button
           key={option.value}

@@ -460,6 +460,117 @@
   }
 }
 
+@layer components {
+  :root {
+    --ui-spring: linear(
+      0,
+      0.27 11%,
+      0.65 23%,
+      0.96 37%,
+      1.08 53%,
+      1.05 64%,
+      1 82%,
+      1
+    );
+  }
+
+  .ui-button-motion {
+    transition: all var(--default-transition-duration)
+      var(--default-transition-timing-function);
+  }
+
+  .ui-context-menu-enter[data-open] {
+    animation: ui-menu-fade-in 100ms ease;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ui-button-motion:active {
+      scale: 0.98;
+    }
+
+    :where([data-slot="special-switch-indicator"]) {
+      transition: all var(--default-transition-duration)
+        var(--default-transition-timing-function);
+    }
+
+    :where([data-slot="switch-thumb"]) {
+      transition: translate var(--default-transition-duration)
+        var(--default-transition-timing-function);
+    }
+
+    .ui-context-menu-enter[data-open] {
+      animation: var(--animate-in);
+    }
+
+    @supports (transition-timing-function: linear(0, 1)) {
+      .ui-button-motion {
+        transition:
+          all var(--default-transition-duration)
+            var(--default-transition-timing-function),
+          scale 235ms var(--ui-spring);
+      }
+
+      .ui-button-motion:active {
+        scale: 0.965;
+        transition:
+          all var(--default-transition-duration)
+            var(--default-transition-timing-function),
+          scale 95ms var(--default-transition-timing-function);
+      }
+
+      :where([data-slot="special-switch-indicator"]) {
+        transition:
+          all var(--default-transition-duration)
+            var(--default-transition-timing-function),
+          left 270ms
+            linear(
+              0,
+              0.18 8%,
+              0.48 16%,
+              0.78 24%,
+              0.99 34%,
+              1.034 44%,
+              1.025 53%,
+              1.015 66%,
+              0.998 82%,
+              1
+            );
+      }
+
+      :where([data-slot="switch-thumb"][data-checked]) {
+        transition: translate 210ms var(--ui-spring);
+      }
+
+      :where([data-slot="switch-thumb"][data-unchecked]) {
+        transition: translate 210ms
+          linear(0, 0.27 11%, 0.65 23%, 0.96 37%, 1 57%, 1);
+      }
+
+      .ui-context-menu-enter[data-open] {
+        animation:
+          ui-menu-settle 220ms var(--ui-spring),
+          ui-menu-fade-in 100ms ease;
+      }
+    }
+  }
+}
+
+@keyframes ui-menu-settle {
+  from {
+    transform: translate(
+        var(--tw-enter-translate-x, 0px),
+        var(--tw-enter-translate-y, 0px)
+      )
+      scale(var(--tw-enter-scale, 1));
+  }
+}
+
+@keyframes ui-menu-fade-in {
+  from {
+    opacity: var(--tw-enter-opacity, 0);
+  }
+}
+
 @keyframes loading-line-wobble {
   0%,
   100% {
