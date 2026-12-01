@@ -114,3 +114,100 @@ export function saveStoredValue(
   if (!key || typeof window === "undefined") return;
   (storage ?? localStorage).setItem(key, value);
 }
+
+export type RgbaColor = { r: number; g: number; b: number; a: number };
+export type HsvaColor = { h: number; s: number; v: number; a: number };
+
+let colorProbe: {
+  element: HTMLSpanElement;
+  context: CanvasRenderingContext2D;
+} | null = null;
+
+/** Resolves any CSS color, including var() and color-mix(), against the document root. */
+export function resolveCssColor(css: string): RgbaColor | null {
+  if (typeof document === "undefined" || !css.trim()) return null;
+  if (!colorProbe) {
+    const element = document.createElement("span");
+    element.style.display = "none";
+    const context = document
+      .createElement("canvas")
+      .getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    colorProbe = { element, context };
+  }
+  const { element, context } = colorProbe;
+  if (!element.isConnected) document.body.appendChild(element);
+  element.style.color = "";
+  element.style.color = css;
+  if (!element.style.color) return null;
+
+  const computed = getComputedStyle(element).color;
+  const rgb = computed.match(/^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/);
+  if (rgb) {
+    const [r, g, b] = rgb.slice(1, 4).map(Number);
+    return { r, g, b, a: rgb[4] === undefined ? 1 : Number(rgb[4]) };
+  }
+
+  context.clearRect(0, 0, 1, 1);
+  context.fillStyle = computed;
+  context.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+  return { r, g, b, a: a / 255 };
+}
+
+export function rgbaToHex({ r, g, b, a }: RgbaColor) {
+  const channels = [r, g, b, ...(a < 1 ? [Math.round(a * 255)] : [])];
+  return `#${channels.map((value) => Math.round(value).toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function rgbaToHsva({ r, g, b, a }: RgbaColor): HsvaColor {
+  const [red, green, blue] = [r / 255, g / 255, b / 255];
+  const max = Math.max(red, green, blue);
+  const delta = max - Math.min(red, green, blue);
+  let hue = 0;
+  if (delta !== 0) {
+    if (max === red) hue = ((green - blue) / delta) % 6;
+    else if (max === green) hue = (blue - red) / delta + 2;
+    else hue = (red - green) / delta + 4;
+  }
+  return {
+    h: (hue * 60 + 360) % 360,
+    s: max === 0 ? 0 : delta / max,
+    v: max,
+    a,
+  };
+}
+
+export function hsvaToRgba({ h, s, v, a }: HsvaColor): RgbaColor {
+  const channel = (offset: number) => {
+    const k = (offset + h / 60) % 6;
+    return Math.round((v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255);
+  };
+  return { r: channel(5), g: channel(3), b: channel(1), a };
+}
+
+function relativeLuminance({ r, g, b }: RgbaColor) {
+  const [red, green, blue] = [r, g, b].map((value) => {
+    const channel = value / 255;
+    return channel <= 0.04045
+      ? channel / 12.92
+      : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+/** WCAG contrast ratio between two opaque colors. */
+export function contrastRatio(first: RgbaColor, second: RgbaColor) {
+  const [light, dark] = [
+    relativeLuminance(first),
+    relativeLuminance(second),
+  ].sort((a, b) => b - a);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+/** Whether black text reads better than white text on this color. */
+export function prefersDarkText(color: RgbaColor) {
+  const black = { r: 0, g: 0, b: 0, a: 1 };
+  const white = { r: 255, g: 255, b: 255, a: 1 };
+  return contrastRatio(color, black) >= contrastRatio(color, white);
+}

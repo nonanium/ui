@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -127,32 +128,75 @@ export function ThemeProvider({
     [customThemes, updateCustomThemes],
   );
 
-  const updateSelectedStyle = useCallback(
-    (update: Partial<Theme> | ((theme: Theme) => Partial<Theme>)) => {
-      const id = selectedTheme.id;
-      if (isBuiltinThemeId(id)) return;
-      updateCustomTheme(id, (current) => ({
-        ...current,
-        ...(typeof update === "function" ? update(current) : update),
-      }));
+  const addTheme = useCallback(
+    (theme: Omit<Theme, "id">) => {
+      const added: Theme = { ...theme, id: createThemeId() };
+      updateCustomThemes([...customThemes, added]);
+      onSelectedThemeIdChange?.(added.id);
+      return added;
     },
-    [selectedTheme.id, updateCustomTheme],
+    [customThemes, onSelectedThemeIdChange, updateCustomThemes],
   );
 
   const duplicateTheme = useCallback(
     (id: string, title?: string) => {
       const source = findTheme(themes, id);
       if (!source) return null;
-      const clone: Theme = {
-        ...structuredClone(source),
-        id: createThemeId(),
+      const { id: _id, ...copy } = structuredClone(source);
+      return addTheme({
+        ...copy,
         title: title ?? `${source.title} Copy`,
-      };
-      updateCustomThemes([...customThemes, clone]);
-      onSelectedThemeIdChange?.(clone.id);
-      return clone;
+        baseThemeId: isBuiltinThemeId(id) ? id : source.baseThemeId,
+      });
     },
-    [customThemes, onSelectedThemeIdChange, themes, updateCustomThemes],
+    [addTheme, themes],
+  );
+
+  // Edits that land before the parent selects a new fork reuse that fork.
+  const pendingForkRef = useRef<{ sourceId: string; theme: Theme } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (!isBuiltinThemeId(selectedTheme.id)) pendingForkRef.current = null;
+  }, [selectedTheme.id]);
+
+  const updateSelectedStyle = useCallback(
+    (update: Partial<Theme> | ((theme: Theme) => Partial<Theme>)) => {
+      const apply = (current: Theme) => ({
+        ...current,
+        ...(typeof update === "function" ? update(current) : update),
+      });
+      const id = selectedTheme.id;
+      if (!isBuiltinThemeId(id)) {
+        updateCustomTheme(id, apply);
+        return;
+      }
+
+      const pending = pendingForkRef.current;
+      const base =
+        pending?.sourceId === id
+          ? pending.theme
+          : {
+              ...structuredClone(selectedTheme),
+              id: createThemeId(),
+              title: `${selectedTheme.title} (custom)`,
+              baseThemeId: id,
+            };
+      const fork = apply(base);
+      pendingForkRef.current = { sourceId: id, theme: fork };
+      updateCustomThemes([
+        ...customThemes.filter((theme) => theme.id !== fork.id),
+        fork,
+      ]);
+      onSelectedThemeIdChange?.(fork.id);
+    },
+    [
+      customThemes,
+      onSelectedThemeIdChange,
+      selectedTheme,
+      updateCustomTheme,
+      updateCustomThemes,
+    ],
   );
 
   const deleteTheme = useCallback(
@@ -260,6 +304,7 @@ export function ThemeProvider({
       selectTheme,
       duplicateTheme,
       deleteTheme,
+      importTheme: addTheme,
       updateCustomTheme,
       updateSelectedStyle,
       theme: themePolarity,
@@ -270,6 +315,7 @@ export function ThemeProvider({
     }),
     [
       activeThemeId,
+      addTheme,
       customThemes,
       defaultThemeId,
       deleteTheme,
