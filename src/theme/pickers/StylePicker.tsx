@@ -1,7 +1,11 @@
-import { useId, useState, type ReactNode } from "react";
-import { ChevronDown } from "lucide-react";
+import { useId } from "react";
 
-import { Button } from "../../cmp/button";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "../../cmp/accordion";
 import { Input } from "../../cmp/input";
 import { Label } from "../../cmp/label";
 import { LabeledSwitch } from "../../cmp/settings-fields";
@@ -13,8 +17,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../../cmp/select";
-import { LabeledSlider } from "../../cmp/slider";
-import { ThemeSelector } from "../BaseThemeSelector";
+import { LabeledSlider, Slider } from "../../cmp/slider";
+import { ThemeActions, ThemeSelector } from "../BaseThemeSelector";
 import { useTheme } from "../Provider";
 import type { ThemeFontFamily, ThemeMonoFontFamily } from "../types";
 import { CustomCssPicker } from "./CustomCssPicker";
@@ -47,29 +51,18 @@ const MONO_FONT_OPTIONS: { value: ThemeMonoFontFamily; label: string }[] = [
   { value: "noto-sans-mono", label: "Noto Sans Mono" },
 ];
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="flex min-w-0 flex-col gap-4">
-      <h2 className="font-heading font-semibold">{title}</h2>
-      {children}
-    </section>
-  );
-}
-
-function FontSelect({
+function FontSelect<Font extends string>({
   id,
   label,
   value,
-  disabled,
   options,
   onSelect,
 }: {
   id: string;
   label: string;
-  value: string;
-  disabled?: boolean;
-  options: { value: string; label: string }[];
-  onSelect: (value: string) => void;
+  value: Font;
+  options: { value: Font; label: string }[];
+  onSelect: (value: Font) => void;
 }) {
   return (
     <div className="grid gap-2 text-sm">
@@ -79,7 +72,6 @@ function FontSelect({
         onValueChange={(next) => {
           if (next !== null) onSelect(next);
         }}
-        disabled={disabled}
       >
         <SelectTrigger id={id} className="w-full">
           <SelectValue>
@@ -99,174 +91,154 @@ function FontSelect({
 }
 
 export function ThemeCustomizer() {
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const soundId = useId();
   const typingSoundId = useId();
   const { settings, updateSettings } = useNonaniumSettings();
   const fontId = useId();
   const monoFontId = useId();
-  const titleId = useId();
-  const {
-    selectedTheme,
-    isBuiltinTheme,
-    resolvedPolarity,
-    updateSelectedStyle,
-  } = useTheme();
-  const isBuiltin = isBuiltinTheme(selectedTheme.id);
+  const { selectedTheme, resolvedPolarity, updateSelectedStyle } = useTheme();
+  const sounds = [
+    {
+      id: soundId,
+      label: "Interaction sounds",
+      enabled: settings.sounds?.enabled === true,
+      volume: settings.sounds?.volume ?? 0.25,
+      onEnabledChange: (enabled: boolean) =>
+        updateSettings({ sounds: { ...settings.sounds, enabled } }),
+      onVolumeChange: (volume: number) =>
+        updateSettings({ sounds: { ...settings.sounds, volume } }),
+    },
+    {
+      id: typingSoundId,
+      label: "Typing sounds",
+      enabled: settings.sounds?.typingEnabled === true,
+      volume: settings.sounds?.typingVolume ?? 0.35,
+      onEnabledChange: (typingEnabled: boolean) =>
+        updateSettings({ sounds: { ...settings.sounds, typingEnabled } }),
+      onVolumeChange: (typingVolume: number) =>
+        updateSettings({ sounds: { ...settings.sounds, typingVolume } }),
+    },
+  ];
 
   return (
-    <div className="w-full min-w-0 space-y-7">
-      <div className="flex flex-col gap-5">
+    <div className="@container flex w-full min-w-0 flex-col gap-6">
+      <section className="flex min-w-0 flex-col gap-4">
+        <h2 className="font-heading font-semibold">Mode</h2>
+        <PolarityPicker />
+      </section>
+
+      <section className="flex min-w-0 flex-col gap-4">
+        <h2 className="font-heading font-semibold">Theme</h2>
         <ThemeSelector />
-        <div className="flex flex-wrap items-end gap-5">
-          <PolarityPicker />
-          <div className="pb-1.5">
-            <LabeledSwitch
-              id={soundId}
-              label="Interaction sounds"
-              checked={settings.sounds?.enabled === true}
-              onCheckedChange={(enabled) =>
-                updateSettings({ sounds: { ...settings.sounds, enabled } })
-              }
-            />
-          </div>
-          <div className="pb-1.5">
-            <LabeledSwitch
-              id={typingSoundId}
-              label="Typing sounds"
-              checked={settings.sounds?.typingEnabled === true}
-              onCheckedChange={(typingEnabled) =>
-                updateSettings({
-                  sounds: { ...settings.sounds, typingEnabled },
-                })
-              }
-            />
-          </div>
-        </div>
-        <div className="grid gap-5 sm:grid-cols-2">
-          <LabeledSlider
-            label="Sound volume"
-            value={Math.round((settings.sounds?.volume ?? 0.25) * 100)}
-            min={0}
-            max={100}
-            step={1}
-            formatValue={(value) => `${value}%`}
-            onValueChange={(value) =>
-              updateSettings({
-                sounds: { ...settings.sounds, volume: value / 100 },
-              })
+        <div className="flex flex-wrap items-center gap-2">
+          <IconPicker
+            logo={selectedTheme.logo}
+            onLogoChange={(logo) => updateSelectedStyle({ logo })}
+          />
+          <Input
+            aria-label="Theme name"
+            className="min-w-0 flex-1 @md:max-w-xs"
+            value={selectedTheme.title}
+            onChange={(event) =>
+              updateSelectedStyle({ title: event.target.value })
             }
           />
-          <LabeledSlider
-            label="Typing volume"
-            value={Math.round((settings.sounds?.typingVolume ?? 0.35) * 100)}
-            min={0}
-            max={100}
-            step={1}
-            formatValue={(value) => `${value}%`}
-            onValueChange={(value) =>
-              updateSettings({
-                sounds: { ...settings.sounds, typingVolume: value / 100 },
-              })
-            }
-          />
+          <ThemeActions />
         </div>
-        {!isBuiltin && (
-          <>
-            <div className="grid gap-6 sm:grid-cols-[auto_1fr] sm:items-start">
-              <IconPicker
-                logo={selectedTheme.logo}
-                onLogoChange={(logo) => updateSelectedStyle({ logo })}
-              />
-              <div className="grid gap-2 text-sm">
-                <Label htmlFor={titleId}>Name</Label>
-                <Input
-                  id={titleId}
-                  value={selectedTheme.title}
-                  onChange={(event) =>
-                    updateSelectedStyle({ title: event.target.value })
-                  }
-                />
-              </div>
-            </div>
-            <Section title="Colors">
-              <TokenEditor mode={resolvedPolarity} />
-            </Section>
-            <Section title="Typography">
-              <div className="grid gap-6 md:grid-cols-2">
-                <FontSelect
-                  id={fontId}
-                  label="Font"
-                  value={selectedTheme.design.fontFamily}
-                  disabled={isBuiltin}
-                  options={FONT_OPTIONS}
-                  onSelect={(value) =>
-                    updateSelectedStyle((theme) => ({
-                      design: {
-                        ...theme.design,
-                        fontFamily: value as ThemeFontFamily,
-                      },
-                    }))
-                  }
-                />
-                <FontSelect
-                  id={monoFontId}
-                  label="Monospace font"
-                  value={selectedTheme.design.monoFontFamily}
-                  disabled={isBuiltin}
-                  options={MONO_FONT_OPTIONS}
-                  onSelect={(value) =>
-                    updateSelectedStyle((theme) => ({
-                      design: {
-                        ...theme.design,
-                        monoFontFamily: value as ThemeMonoFontFamily,
-                      },
-                    }))
-                  }
-                />
-                <LabeledSlider
-                  label="Font scale"
-                  value={selectedTheme.design.fontScale}
-                  disabled={isBuiltin}
-                  min={0.875}
-                  max={1.2}
-                  step={0.025}
-                  formatValue={(v) => `${Math.round(v * 100)}%`}
-                  onValueChange={(value) =>
-                    updateSelectedStyle((theme) => ({
-                      design: { ...theme.design, fontScale: value },
-                    }))
-                  }
-                />
-              </div>
-            </Section>
-            <Section title="Component styles">
-              <RulesEditor />
-            </Section>
-            <div>
-              <Button
-                className="flex-1/2 md:flex-none"
-                variant="outline"
-                aria-expanded={advancedOpen}
-                onClick={() => setAdvancedOpen((open) => !open)}
+      </section>
+
+      <Accordion defaultValue={["colors"]}>
+        <AccordionItem value="colors">
+          <AccordionTrigger>Colors</AccordionTrigger>
+          <AccordionContent className="pt-2">
+            <TokenEditor mode={resolvedPolarity} />
+          </AccordionContent>
+        </AccordionItem>
+        <AccordionItem value="typography">
+          <AccordionTrigger>Typography</AccordionTrigger>
+          <AccordionContent className="grid gap-6 pt-2 @2xl:grid-cols-3">
+            <FontSelect
+              id={fontId}
+              label="Font"
+              value={selectedTheme.design.fontFamily}
+              options={FONT_OPTIONS}
+              onSelect={(value) =>
+                updateSelectedStyle((theme) => ({
+                  design: { ...theme.design, fontFamily: value },
+                }))
+              }
+            />
+            <FontSelect
+              id={monoFontId}
+              label="Monospace font"
+              value={selectedTheme.design.monoFontFamily}
+              options={MONO_FONT_OPTIONS}
+              onSelect={(value) =>
+                updateSelectedStyle((theme) => ({
+                  design: { ...theme.design, monoFontFamily: value },
+                }))
+              }
+            />
+            <LabeledSlider
+              label="Font scale"
+              value={selectedTheme.design.fontScale}
+              min={0.875}
+              max={1.2}
+              step={0.025}
+              formatValue={(v) => `${Math.round(v * 100)}%`}
+              onValueChange={(value) =>
+                updateSelectedStyle((theme) => ({
+                  design: { ...theme.design, fontScale: value },
+                }))
+              }
+            />
+          </AccordionContent>
+        </AccordionItem>
+        <AccordionItem value="sounds">
+          <AccordionTrigger>Sounds</AccordionTrigger>
+          <AccordionContent className="flex flex-col gap-4 pt-2">
+            {sounds.map((sound) => (
+              <div
+                key={sound.id}
+                className="grid grid-cols-[minmax(0,1fr)_8rem] items-center gap-x-6 @md:grid-cols-[12rem_12rem]"
               >
-                Advanced Options
-                <ChevronDown
-                  data-icon="inline-end"
-                  className={advancedOpen ? "rotate-180" : undefined}
+                <LabeledSwitch
+                  id={sound.id}
+                  label={sound.label}
+                  checked={sound.enabled}
+                  onCheckedChange={sound.onEnabledChange}
                 />
-              </Button>
-              {advancedOpen && (
-                <div className="mt-6">
-                  <Section title="Custom CSS">
-                    <CustomCssPicker disabled={isBuiltin} />
-                  </Section>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
+                {sound.enabled && (
+                  <Slider
+                    aria-label={`${sound.label} volume`}
+                    value={[Math.round(sound.volume * 100)]}
+                    min={0}
+                    max={100}
+                    step={1}
+                    onValueChange={(value) =>
+                      sound.onVolumeChange(
+                        (Array.isArray(value) ? value[0] : value) / 100,
+                      )
+                    }
+                  />
+                )}
+              </div>
+            ))}
+          </AccordionContent>
+        </AccordionItem>
+        <AccordionItem value="rules">
+          <AccordionTrigger>Component styles</AccordionTrigger>
+          <AccordionContent className="pt-2">
+            <RulesEditor />
+          </AccordionContent>
+        </AccordionItem>
+        <AccordionItem value="css">
+          <AccordionTrigger>Custom CSS</AccordionTrigger>
+          <AccordionContent className="pt-2">
+            <CustomCssPicker />
+          </AccordionContent>
+        </AccordionItem>
+      </Accordion>
     </div>
   );
 }

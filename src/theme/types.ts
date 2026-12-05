@@ -77,6 +77,8 @@ export type Theme = ThemeStyle & {
   title: string;
   /** Icon URL. Built-ins ship asset URLs, custom themes store data URLs. */
   logo: string;
+  /** Built-in preset this theme was copied from, used to reset values. */
+  baseThemeId?: string;
 };
 
 export type ThemeProviderProps = {
@@ -115,7 +117,9 @@ export type ThemeProviderState = {
     id: string,
     update: Theme | ((current: Theme) => Theme),
   ) => void;
-  /** Updates the selected theme. No-op while a preset is selected. */
+  /** Adds a theme from outside, e.g. an imported file, and selects it. */
+  importTheme: (theme: Omit<Theme, "id">) => Theme;
+  /** Updates the selected theme. Editing a preset first copies it. */
   updateSelectedStyle: (
     update: Partial<Theme> | ((theme: Theme) => Partial<Theme>),
   ) => void;

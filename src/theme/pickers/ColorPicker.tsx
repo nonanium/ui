@@ -1,104 +1,262 @@
-import { Trash } from "lucide-react";
-import { Button } from "../../cmp/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogTrigger,
-} from "../../cmp/dialog";
-import { HuePicker } from "../../cmp/hue-picker";
-import { Input } from "../../cmp/input";
-import { COLOR_PICKER_FALLBACK, hexToHsl, hslToHex } from "../utils";
+import { useState, type PointerEvent, type ReactNode } from "react";
+import { RotateCcw } from "lucide-react";
 
-/**
- * Color swatch button that opens the shared hue picker dialog. Used by every
- * color picker so they all behave the same.
- */
+import { Button } from "../../cmp/button";
+import { Input } from "../../cmp/input";
+import { Popover, PopoverContent, PopoverTrigger } from "../../cmp/popover";
+import { cn } from "../../lib/utils";
+import {
+  COLOR_PICKER_FALLBACK,
+  hsvaToRgba,
+  resolveCssColor,
+  rgbaToHex,
+  rgbaToHsva,
+  type HsvaColor,
+} from "../utils";
+
+const CHECKERBOARD =
+  "repeating-conic-gradient(color-mix(in srgb,var(--foreground) 18%,transparent) 0 25%,transparent 0 50%) 0 0/8px 8px";
+
+const clampFraction = (value: number) => Math.min(Math.max(value, 0), 1);
+
+function pointerFraction(event: PointerEvent<HTMLDivElement>) {
+  const rect = event.currentTarget.getBoundingClientRect();
+  return {
+    x: clampFraction((event.clientX - rect.left) / rect.width),
+    y: clampFraction((event.clientY - rect.top) / rect.height),
+  };
+}
+
+const ARROW_STEPS: Record<string, { x: number; y: number }> = {
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+};
+
+function DragSurface({
+  className,
+  style,
+  position,
+  onDrag,
+  children,
+}: {
+  className: string;
+  style: React.CSSProperties;
+  position: { x: number; y: number };
+  onDrag: (position: { x: number; y: number }) => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={cn(
+        "relative touch-none outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+        className,
+      )}
+      style={style}
+      tabIndex={0}
+      onKeyDown={(event) => {
+        const step = ARROW_STEPS[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const size = event.shiftKey ? 0.1 : 0.01;
+        onDrag({
+          x: clampFraction(position.x + step.x * size),
+          y: clampFraction(position.y + step.y * size),
+        });
+      }}
+      onPointerDown={(event) => {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        onDrag(pointerFraction(event));
+      }}
+      onPointerMove={(event) => {
+        if (event.currentTarget.hasPointerCapture(event.pointerId))
+          onDrag(pointerFraction(event));
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+function Thumb({ x, y, color }: { x: number; y: number; color: string }) {
+  return (
+    <span
+      className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-[0_0_0_1px_rgb(0_0_0/.35),0_2px_4px_rgb(0_0_0/.3)]"
+      style={{ left: `${x * 100}%`, top: `${y * 100}%`, background: color }}
+    />
+  );
+}
+
+function ColorEditor({
+  initial,
+  palette,
+  onColorChange,
+}: {
+  initial: HsvaColor;
+  palette: { color: string; label: string }[];
+  onColorChange: (color: string) => void;
+}) {
+  const [hsva, setHsva] = useState(initial);
+  const hex = rgbaToHex(hsvaToRgba(hsva));
+  const [draft, setDraft] = useState<string | null>(null);
+  const opaque = rgbaToHex(hsvaToRgba({ ...hsva, a: 1 }));
+
+  const change = (next: HsvaColor) => {
+    setHsva(next);
+    setDraft(null);
+    onColorChange(rgbaToHex(hsvaToRgba(next)));
+  };
+
+  const applyHex = (value: string) => {
+    const digits = value.slice(1);
+    const full =
+      digits.length <= 4
+        ? digits.replace(/./g, (digit) => digit + digit)
+        : digits;
+    const [r, g, b, a = 255] = (full.match(/../g) ?? []).map((pair) =>
+      Number.parseInt(pair, 16),
+    );
+    change(rgbaToHsva({ r, g, b, a: a / 255 }));
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <DragSurface
+        className="aspect-[3/2] w-full rounded-md"
+        style={{
+          background: `linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,hsl(${hsva.h} 100% 50%))`,
+        }}
+        position={{ x: hsva.s, y: 1 - hsva.v }}
+        onDrag={({ x, y }) => change({ ...hsva, s: x, v: 1 - y })}
+      >
+        <Thumb x={hsva.s} y={1 - hsva.v} color={opaque} />
+      </DragSurface>
+      <DragSurface
+        className="h-3 w-full rounded-full"
+        style={{
+          background:
+            "linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)",
+        }}
+        position={{ x: hsva.h / 360, y: 0.5 }}
+        onDrag={({ x }) => change({ ...hsva, h: Math.min(x * 360, 359.9) })}
+      >
+        <Thumb x={hsva.h / 360} y={0.5} color={`hsl(${hsva.h} 100% 50%)`} />
+      </DragSurface>
+      <DragSurface
+        className="h-3 w-full rounded-full"
+        style={{
+          background: `linear-gradient(to right,transparent,${opaque}),${CHECKERBOARD}`,
+        }}
+        position={{ x: hsva.a, y: 0.5 }}
+        onDrag={({ x }) => change({ ...hsva, a: Math.round(x * 100) / 100 })}
+      >
+        <Thumb x={hsva.a} y={0.5} color={hex} />
+      </DragSurface>
+      <Input
+        aria-label="Hex color"
+        value={draft ?? hex}
+        spellCheck={false}
+        className="font-mono text-xs"
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (/^#([0-9a-f]{6}|[0-9a-f]{8})$/i.test(event.target.value))
+            applyHex(event.target.value);
+        }}
+        onBlur={() => {
+          if (draft && /^#[0-9a-f]{3,4}$/i.test(draft)) applyHex(draft);
+          setDraft(null);
+        }}
+      />
+      <div className="flex min-h-5 flex-wrap gap-1.5">
+        {palette.map(({ color, label }) => (
+          <button
+            key={color}
+            type="button"
+            title={label}
+            aria-label={label}
+            className="size-5 rounded-full border border-foreground/20"
+            style={{ background: color }}
+            onClick={() => applyHex(color)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Accepts CSS colors, including var() references, and emits hex. */
 export function ColorSwatch({
   label,
   color,
   onColorChange,
-  disabled = false,
+  onReset,
+  canReset,
+  palette,
 }: {
   label: string;
   color: string;
   onColorChange: (color: string) => void;
-  disabled?: boolean;
+  onReset?: () => void;
+  canReset?: boolean;
+  palette: { color: string; label: string }[];
 }) {
-  const selected = color || COLOR_PICKER_FALLBACK;
-  const hsl = hexToHsl(selected);
+  const [initial, setInitial] = useState<HsvaColor | null>(null);
 
   return (
-    <Dialog>
-      <DialogTrigger
-        disabled={disabled}
+    <Popover
+      open={initial !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          setInitial(null);
+          return;
+        }
+        const rgba =
+          resolveCssColor(color) ?? resolveCssColor(COLOR_PICKER_FALLBACK);
+        setInitial(rgba ? rgbaToHsva(rgba) : null);
+      }}
+    >
+      <PopoverTrigger
         render={
           <button
             aria-label={`Edit ${label.toLowerCase()}`}
-            className="size-8 shrink-0 rounded-full border border-foreground/20 outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-            style={{ background: selected }}
+            title={label}
+            className="flex shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
             type="button"
-          />
+          >
+            <span
+              className="size-8 shrink-0 rounded-full border border-foreground/20"
+              style={{
+                background: `linear-gradient(${color},${color}),${CHECKERBOARD}`,
+              }}
+            />
+          </button>
         }
       />
-      <DialogContent className="aspect-square w-[calc(100%-2rem)] max-w-80! p-4">
-        <DialogTitle className="sr-only">
-          Edit {label.toLowerCase()}
-        </DialogTitle>
-        <HuePicker
-          aria-label={`${label} hue`}
-          className="size-full"
-          color={selected}
-          value={hsl.h}
-          onValueChange={(hue) => onColorChange(hslToHex({ ...hsl, h: hue }))}
-        />
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-export function ColorPicker({
-  label,
-  value,
-  onChange,
-  allowEmpty = false,
-  disabled = false,
-}: {
-  label: React.ReactNode;
-  value: string;
-  onChange: (color: string) => void;
-  allowEmpty?: boolean;
-  disabled?: boolean;
-}) {
-  const isEmpty = value === "";
-  const accessibleLabel = typeof label === "string" ? label : "Color";
-
-  return (
-    <div className="flex w-full max-w-65 items-center gap-2">
-      <ColorSwatch
-        label={accessibleLabel}
-        color={value}
-        onColorChange={onChange}
-        disabled={disabled}
-      />
-      <Input
-        aria-label={accessibleLabel}
-        placeholder="No color selected"
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
-      />
-      {allowEmpty && (
-        <Button
-          aria-label="Clear color"
-          className="h-8 w-8"
-          variant="destructive"
-          disabled={isEmpty || disabled}
-          onClick={() => onChange("")}
-        >
-          <Trash />
-        </Button>
-      )}
-    </div>
+      <PopoverContent className="w-56" disableAnchorTracking>
+        {initial && (
+          <ColorEditor
+            initial={initial}
+            palette={palette}
+            onColorChange={onColorChange}
+          />
+        )}
+        {onReset && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="w-fit"
+            disabled={!canReset}
+            onClick={() => {
+              onReset();
+              setInitial(null);
+            }}
+          >
+            <RotateCcw data-icon="inline-start" />
+            Reset
+          </Button>
+        )}
+      </PopoverContent>
+    </Popover>
   );
 }

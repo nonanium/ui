@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Upload } from "lucide-react";
 
 import { Button } from "../../cmp/button";
-import { Label } from "../../cmp/label";
+
 import { convertThemeIcon } from "../icon";
 
 export function IconPicker({
@@ -29,38 +29,31 @@ export function IconPicker({
   };
 
   return (
-    <div className="flex flex-col gap-2">
-      <Label>Icon</Label>
-      <div className="flex items-center gap-4">
-        <img
-          src={logo}
-          alt="Theme icon"
-          className="size-16 shrink-0 rounded-md border border-border bg-muted/40 object-contain"
-        />
-        <div className="flex flex-col gap-1.5">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="w-fit"
-            onClick={() => inputRef.current?.click()}
-          >
-            <Upload data-icon="inline-start" />
-            Upload image
-          </Button>
-        </div>
-        <input
-          ref={inputRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={(event) => {
-            void handleFile(event.target.files?.[0]);
-            event.target.value = "";
-          }}
-        />
-      </div>
-      {error && <p className="text-sm text-destructive">{error}</p>}
-    </div>
+    <>
+      <Button
+        variant="outline"
+        size="icon"
+        aria-label="Change icon"
+        title="Change icon"
+        className="group relative shrink-0 overflow-hidden p-0"
+        onClick={() => inputRef.current?.click()}
+      >
+        <img src={logo} alt="" className="size-full object-contain" />
+        <span className="absolute inset-0 hidden items-center justify-center bg-background/70 group-hover:flex group-focus-visible:flex">
+          <Upload className="size-4" />
+        </span>
+      </Button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(event) => {
+          void handleFile(event.target.files?.[0]);
+          event.target.value = "";
+        }}
+      />
+      {error && <p className="order-last text-sm text-destructive">{error}</p>}
+    </>
   );
 }

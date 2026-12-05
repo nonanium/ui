@@ -46,6 +46,7 @@ function PopoverContent({
   sideOffset = 4,
   collisionPadding,
   anchor,
+  disableAnchorTracking,
   portalProps,
   ...props
 }: PopoverPrimitive.Popup.Props &
@@ -57,6 +58,7 @@ function PopoverContent({
     | "sideOffset"
     | "collisionPadding"
     | "anchor"
+    | "disableAnchorTracking"
   > & {
     portalProps?: PopoverPrimitive.Portal.Props;
   }) {
@@ -75,6 +77,7 @@ function PopoverContent({
         sideOffset={sideOffset}
         collisionPadding={collisionPadding ?? safeAreaCollisionPadding}
         anchor={anchor}
+        disableAnchorTracking={disableAnchorTracking}
         className={cn("isolate z-50", drawer && mobileDrawerRecipes.positioner)}
       >
         <PopoverPrimitive.Popup

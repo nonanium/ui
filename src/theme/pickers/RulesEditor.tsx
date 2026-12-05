@@ -110,12 +110,14 @@ function RuleRow({
         >
           {rule.label || "Untitled rule"}
         </button>
-        <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
+        <span className="hidden shrink-0 text-xs text-muted-foreground @md:inline">
           {rule.group}
         </span>
-        <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-          {modeLabel(rule.mode)}
-        </span>
+        {rule.mode !== "both" && (
+          <span className="hidden shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground @md:inline">
+            {modeLabel(rule.mode)}
+          </span>
+        )}
         <div className="flex shrink-0 items-center">
           <Button
             className="hover:bg-muted-foreground/10!"
@@ -248,9 +250,6 @@ export function RulesEditor() {
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-sm text-muted-foreground">
-          Rules apply in order.
-        </p>
         <DropdownMenu>
           <DropdownMenuTrigger
             render={
