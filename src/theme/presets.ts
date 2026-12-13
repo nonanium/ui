@@ -12,12 +12,8 @@ const TENSAMIN_LOGO = new URL("./assets/tensamin-logo.svg", import.meta.url)
   .href;
 const NONANIUM_LOGO = new URL("./assets/nonanium-logo.svg", import.meta.url)
   .href;
+const GAMMA_LOGO = new URL("./assets/gamma-logo.svg", import.meta.url).href;
 const SECRET_LOGO = new URL("./assets/secret-logo.svg", import.meta.url).href;
-const BACKLOT_LOGO = new URL("./assets/backlot-logo.svg", import.meta.url).href;
-const OG_TENSAMIN_LOGO = new URL(
-  "./assets/tensamin-og-logo.png",
-  import.meta.url,
-).href;
 
 /**
  * Builds a theme's rules from rule preset ids, in order. Each reference
@@ -86,87 +82,6 @@ const TENSAMIN: Theme = {
     },
   },
   rules: presetRules("tensamin", ["ghost-hover-muted", "corners-medium"]),
-};
-
-const OG_TENSAMIN: Theme = {
-  id: "og-tensamin",
-  title: "OG Tensamin",
-  logo: OG_TENSAMIN_LOGO,
-  design: DEFAULT_THEME_DESIGN,
-  customCss: "",
-  tokens: {
-    light: {
-      "--background": "#f1f2fb",
-      "--foreground": "#17181e",
-      "--card": "var(--background)",
-      "--card-foreground": "#17181e",
-      "--popover": "#f8f8fd",
-      "--popover-foreground": "#17181e",
-      "--primary": "#aca1cf",
-      "--primary-foreground": "#0f1014",
-      "--primary-foreground-alt": "#71649d",
-      "--secondary": "#e1e2f0",
-      "--secondary-foreground": "#17181e",
-      "--muted": "#e7e8f3",
-      "--muted-foreground": "#626575",
-      "--accent": "#d8daed",
-      "--accent-foreground": "#0f1014",
-      "--destructive": "#bd555d",
-      "--border": "#cfd1e0",
-      "--input": "#c1c4d5",
-      "--ring": "#8274b2",
-      "--sidebar": "#e7e8f5",
-      "--sidebar-foreground": "#17181e",
-      "--sidebar-primary": "#aca1cf",
-      "--sidebar-primary-foreground": "#0f1014",
-      "--sidebar-accent": "#d8daed",
-      "--sidebar-accent-foreground": "#0f1014",
-      "--sidebar-border": "#cfd1e0",
-      "--sidebar-ring": "#8274b2",
-      "--chart-1": "#90b99f",
-      "--chart-2": "#babbf1",
-      "--chart-3": "#aca1cf",
-      "--chart-4": "#e29eca",
-      "--chart-5": "#e5c890",
-      "--markdown-code-background": "var(--card)",
-    },
-    dark: {
-      "--background": "#0f1014",
-      "--foreground": "#bebbc3",
-      "--card": "#17181e",
-      "--card-foreground": "#bebbc3",
-      "--popover": "#17181e",
-      "--popover-foreground": "#bebbc3",
-      "--primary": "#aca1cf",
-      "--primary-foreground": "#0f1014",
-      "--primary-foreground-alt": "#babbf1",
-      "--secondary": "#282a33",
-      "--secondary-foreground": "#d8d6db",
-      "--muted": "#17181e",
-      "--muted-foreground": "#a4a0ab",
-      "--accent": "#282a33",
-      "--accent-foreground": "#f2f1f3",
-      "--destructive": "#bd555d",
-      "--border": "#282a33",
-      "--input": "#383b46",
-      "--ring": "#aca1cf",
-      "--sidebar": "#0f1014",
-      "--sidebar-foreground": "#bebbc3",
-      "--sidebar-primary": "#aca1cf",
-      "--sidebar-primary-foreground": "#0f1014",
-      "--sidebar-accent": "#282a33",
-      "--sidebar-accent-foreground": "#f2f1f3",
-      "--sidebar-border": "#282a33",
-      "--sidebar-ring": "#aca1cf",
-      "--chart-1": "#90b99f",
-      "--chart-2": "#babbf1",
-      "--chart-3": "#aca1cf",
-      "--chart-4": "#e29eca",
-      "--chart-5": "#e5c890",
-      "--markdown-code-background": "var(--card)",
-    },
-  },
-  rules: presetRules("og-tensamin", ["popup-colors", "menu-item-highlight"]),
 };
 
 const NONANIUM: Theme = {
@@ -263,6 +178,156 @@ const NONANIUM: Theme = {
     "ghost-hover-filled",
     "link-button-hover",
   ]),
+};
+
+const GAMMA: Theme = {
+  id: "gamma",
+  title: "Gamma",
+  logo: GAMMA_LOGO,
+  design: DEFAULT_THEME_DESIGN,
+  customCss: `@keyframes gamma-projector-sweep {
+  0% { transform: translateX(-160%) skewX(-18deg); opacity: 0; }
+  15%, 75% { opacity: 1; }
+  100% { transform: translateX(360%) skewX(-18deg); opacity: 0; }
+}`,
+  tokens: {
+    light: {
+      "--background": "#fafafa",
+      "--foreground": "#171717",
+      "--card": "var(--popover)",
+      "--card-foreground": "#171717",
+      "--popover": "#ffffff",
+      "--popover-foreground": "#171717",
+      "--primary": "#e7006f",
+      "--primary-foreground": "#000000",
+      "--primary-foreground-alt": "#d1206f",
+      "--secondary": "#eeeeee",
+      "--secondary-foreground": "#171717",
+      "--muted": "#f2f2f2",
+      "--muted-foreground": "#666666",
+      "--accent": "#e8e8e8",
+      "--accent-foreground": "#171717",
+      "--destructive": "#b91c1c",
+      "--border": "#dddddd",
+      "--input": "#dddddd",
+      "--ring": "#e7006f",
+      "--chart-1": "#e7006f",
+      "--chart-2": "#2563eb",
+      "--chart-3": "#15803d",
+      "--chart-4": "#ca8a04",
+      "--chart-5": "#8c47ad",
+      "--sidebar": "#f2f2f2",
+      "--sidebar-foreground": "#171717",
+      "--sidebar-primary": "#e7006f",
+      "--sidebar-primary-foreground": "#000000",
+      "--sidebar-accent": "#e8e8e8",
+      "--sidebar-accent-foreground": "#171717",
+      "--sidebar-border": "#dddddd",
+      "--sidebar-ring": "#e7006f",
+      "--markdown-code-background": "var(--card)",
+    },
+    dark: {
+      "--background": "#000000",
+      "--foreground": "#ededed",
+      "--card": "var(--popover)",
+      "--card-foreground": "#ededed",
+      "--popover": "#181818",
+      "--popover-foreground": "#ededed",
+      "--primary": "#e7006f",
+      "--primary-foreground": "#000000",
+      "--primary-foreground-alt": "#fa6aae",
+      "--secondary": "#181818",
+      "--secondary-foreground": "#ededed",
+      "--muted": "#101010",
+      "--muted-foreground": "#a3a3a3",
+      "--accent": "#262626",
+      "--accent-foreground": "#ededed",
+      "--destructive": "#cc4848",
+      "--border": "#262626",
+      "--input": "#707070",
+      "--ring": "#e7006f",
+      "--chart-1": "#e7006f",
+      "--chart-2": "#4e96cc",
+      "--chart-3": "#93b373",
+      "--chart-4": "#eaaf03",
+      "--chart-5": "#cf8fe6",
+      "--sidebar": "#101010",
+      "--sidebar-foreground": "#ededed",
+      "--sidebar-primary": "#e7006f",
+      "--sidebar-primary-foreground": "#000000",
+      "--sidebar-accent": "#181818",
+      "--sidebar-accent-foreground": "#ededed",
+      "--sidebar-border": "#262626",
+      "--sidebar-ring": "#e7006f",
+      "--markdown-code-background": "var(--card)",
+    },
+  },
+  rules: [
+    ...presetRules("gamma", [
+      "corners-seven",
+      "page-background",
+      "standard-control-corners",
+      "primary-button-bordered",
+      "secondary-button-bordered",
+      "secondary-button-hover",
+      "input-fill",
+      "input-hover",
+      "input-focus-primary",
+      "destructive-bordered",
+      "ghost-hover-filled",
+      "link-button-hover",
+    ]),
+    {
+      id: "gamma-primary-interactive",
+      label: "Primary interactive contrast",
+      group: "Buttons",
+      mode: "both",
+      selector:
+        '[data-ui-button][data-variant="default"]:is(:hover, :focus-visible, [aria-expanded="true"])',
+      declarations:
+        "background-color: color-mix(in oklab, var(--primary) 85%, var(--primary-foreground-alt)) !important;",
+      layer: "theme",
+    },
+    {
+      id: "gamma-projector-button",
+      label: "Projector button frame",
+      group: "Buttons",
+      mode: "both",
+      selector: '[data-ui-button][data-variant="default"]',
+      declarations: "position: relative; isolation: isolate; overflow: hidden;",
+    },
+    {
+      id: "gamma-projector-light",
+      label: "Projector light",
+      group: "Buttons",
+      mode: "both",
+      selector: '[data-ui-button][data-variant="default"]::before',
+      declarations: `content: "";
+position: absolute;
+z-index: -1;
+inset-block: 0;
+left: 0;
+width: 45%;
+pointer-events: none;
+background: linear-gradient(90deg, transparent, rgb(255 220 236 / 30%), transparent);
+opacity: 0;
+transform: translateX(-160%) skewX(-18deg);`,
+    },
+    {
+      id: "gamma-projector-interactive",
+      label: "Projector sweep on interaction",
+      group: "Buttons",
+      mode: "both",
+      selector:
+        '[data-ui-button][data-variant="default"]:not(:disabled):not([data-disabled]):is(:hover, :focus-visible)::before',
+      declarations: `animation: gamma-projector-sweep 650ms ease-out both;
+@media (prefers-reduced-motion: reduce) {
+  animation: none;
+  opacity: 0.45;
+  transform: translateX(65%) skewX(-18deg);
+}`,
+    },
+  ],
 };
 
 const SECRET: Theme = {
@@ -423,8 +488,8 @@ transform: translateX(-160%) skewX(-75deg);`,
 
 const BACKLOT: Theme = {
   id: "backlot",
-  title: "Backlot",
-  logo: BACKLOT_LOGO,
+  title: "Secret 2",
+  logo: SECRET_LOGO,
   design: DEFAULT_THEME_DESIGN,
   customCss: `@keyframes backlot-projector-sweep {
   0% { transform: translateX(-160%) skewX(-18deg); opacity: 0; }
@@ -587,8 +652,8 @@ transform: translateX(-160%) skewX(-18deg);`,
 
 export const BUILT_IN_THEMES: readonly Theme[] = Object.freeze([
   TENSAMIN,
-  OG_TENSAMIN,
   NONANIUM,
+  GAMMA,
   SECRET,
   BACKLOT,
 ]);
