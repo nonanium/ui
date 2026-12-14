@@ -50,6 +50,10 @@ export type MeshEdgeData = {
   kind?: "mutual" | "backbone";
   // Drawn, but ignored by the layout.
   learned?: boolean;
+  // False keeps the edge in the layout without drawing it.
+  shown?: boolean;
+  // 0..1 drawn line weight; defaults to similarity.
+  weight?: number;
 };
 
 export type MeshLink = {
@@ -64,6 +68,9 @@ export const meshSimilarity = (data?: MeshEdgeData) =>
   unit(data?.similarity, 0.5);
 export const meshRanking = (data?: MeshEdgeData) =>
   unit(data?.ranking, meshSimilarity(data));
+
+export const meshWeight = (data?: MeshEdgeData) =>
+  unit(data?.weight, meshSimilarity(data));
 
 export const isMeshConnector = (
   data: MeshEdgeData | undefined,

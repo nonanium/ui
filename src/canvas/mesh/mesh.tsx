@@ -1,11 +1,13 @@
 import {
   createContext,
   useContext,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
   type HTMLAttributes,
   type ReactNode,
+  type Ref,
 } from "react";
 import {
   Maximize,
@@ -24,6 +26,7 @@ import { Switch } from "../../cmp/switch.js";
 import { cn } from "../../lib/utils.js";
 import { Canvas, type CanvasProps } from "../canvas.js";
 import { useCanvasSelector } from "../store.js";
+import type { Point } from "../types.js";
 import { MeshEngine } from "./engine.js";
 import {
   defaultMeshLayout,
@@ -35,9 +38,11 @@ import {
   clearSavedMesh,
   MeshView,
   readSavedMesh,
+  type MeshInspection,
   type MeshNode,
   type MeshDecorations,
   type MeshNodeData,
+  type MeshSnapshot,
   type MeshStore,
   type MeshViewOptions,
 } from "./view.js";
@@ -45,7 +50,11 @@ import {
 export {
   meshCategoryColor,
   type MeshDecorations,
+  type MeshDrawFrame,
+  type MeshInspection,
+  type MeshNode,
   type MeshNodeData,
+  type MeshSnapshot,
 } from "./view.js";
 
 type MeshController = {
@@ -66,12 +75,44 @@ type MeshController = {
   resetSavedLayout?: () => void;
 };
 
+// Imperative control for code outside <MeshGraph>, e.g. header buttons and persistence.
+export type MeshGraphHandle = {
+  fit: () => void;
+  rearrange: () => void;
+  // Writes live positions into the store.
+  flush: () => void;
+  // Current positions, pins, freeze state and viewport; null until placed.
+  snapshot: () => MeshSnapshot | null;
+  inspect: () => MeshInspection;
+  nodeAt: (clientX: number, clientY: number) => MeshNode | null;
+  // Live node centre in world space.
+  getNodePosition: (id: string) => Point | null;
+  // Redraws, e.g. after data read by `onDraw` changes outside React.
+  redraw: () => void;
+};
+
 const MeshContext = createContext<MeshController | null>(null);
 
 export function useMesh() {
   const mesh = useContext(MeshContext);
   if (!mesh) throw new Error("useMesh must be used inside <MeshGraph>");
   return mesh;
+}
+
+// Uncontrolled unless `value` is given; `onChange` fires either way.
+function useControllable<T>(
+  value: T | undefined,
+  initial: T | (() => T),
+  onChange?: (value: T) => void,
+) {
+  const [state, setState] = useState(initial);
+  const current = value === undefined ? state : value;
+  const set = (next: T) => {
+    if (Object.is(next, current)) return;
+    if (value === undefined) setState(next);
+    onChange?.(next);
+  };
+  return [current, set] as const;
 }
 
 export type MeshGraphProps = Omit<
@@ -83,98 +124,180 @@ export type MeshGraphProps = Omit<
   | "store"
   | "nodeLayers"
 > & {
+  ref?: Ref<MeshGraphHandle>;
   store: MeshStore;
+  layout?: MeshLayout;
   defaultLayout?: Partial<MeshLayout>;
+  onLayoutChange?: (layout: MeshLayout) => void;
   // Groups similar nodes into detected communities (Louvain over the links) and lays them out apart.
+  communities?: boolean;
   defaultCommunities?: boolean;
+  onCommunitiesChange?: (communities: boolean) => void;
   // Community resolution; higher values split into more, smaller groups.
   defaultResolution?: number;
   // Dot colour: by category (falling back to group), detected community, or uniform.
   defaultColorBy?: MeshViewOptions["colorBy"];
   // Colour glows, radar charts (from `scores`) and artwork (from `image`) on the most prominent nodes.
   decorations?: Partial<MeshDecorations>;
+  frozen?: boolean;
   defaultFrozen?: boolean;
+  onFrozenChange?: (frozen: boolean) => void;
+  // Matches labels; `matches` (node IDs) or `match` take precedence. Memoise `match`.
   search?: string;
+  matches?: ReadonlySet<string>;
+  match?: (node: MeshNode) => boolean;
   // "hide" removes non-matching nodes and their edges.
   searchMode?: "highlight" | "hide";
+  // Extra nodes drawn as highlighted, with their labels shown.
+  highlight?: ReadonlySet<string>;
+  // Keeps the camera centred on this node while it moves.
+  follow?: string | null;
   sizeBy?: "degree" | "uniform";
   labels?: "auto" | "always" | "never";
+  // 0..2; scales how many labels show at once.
+  labelDensity?: number;
   // Obsidian-style: hovering dims everything but the node and its neighbours.
   hoverHighlight?: boolean;
   // Local graph: only nodes within `depth` links of `focus` stay visible.
   focus?: string | null;
   depth?: number;
-  // Saves positions, pins and freeze state in localStorage under this key.
+  // Saves positions, pins, freeze state and viewport in localStorage under this key.
   persistKey?: string;
+  // A saved layout, applied without rearranging whenever it changes; controlled `frozen` takes precedence.
+  // "loading" holds new topology unplaced until the snapshot or null arrives.
+  snapshot?: MeshSnapshot | null | "loading";
+  // Fires when the layout settles or a drag ends, with unchanged snapshots skipped.
+  onLayoutStable?: (snapshot: MeshSnapshot) => void;
+  // `recovered` is true when the layout fell back to the main thread and keeps running.
+  onLayoutError?: (error: Error, recovered: boolean) => void;
   nodeColor?: (node: MeshNode) => string | undefined;
-  onNodeActivate?: (node: MeshNode) => void;
+  // Draws in world space, under the dots and again over them.
+  onDraw?: MeshViewOptions["onDraw"];
+  // Double click or tap; the event carries the modifier keys.
+  onNodeActivate?: (node: MeshNode, event: PointerEvent) => void;
+  // Return true to take over a press on a node: no selection, drag, pan or marquee follows.
+  onNodePointerDown?: (node: MeshNode, event: PointerEvent) => boolean | void;
+  onNodeContextMenu?: (node: MeshNode, event: MouseEvent) => void;
 };
 
 // Force-directed map drawn on a 2D canvas, with the layout solved in a Web Worker.
 export function MeshGraph({
+  ref,
   store,
+  layout: layoutProp,
   defaultLayout,
+  onLayoutChange,
+  communities: communitiesProp,
   defaultCommunities = false,
+  onCommunitiesChange,
   defaultResolution = 1,
   defaultColorBy = "category",
   decorations,
+  frozen: frozenProp,
   defaultFrozen,
+  onFrozenChange,
   search = "",
+  matches,
+  match,
   searchMode = "highlight",
+  highlight,
+  follow = null,
   sizeBy = "degree",
   labels = "auto",
+  labelDensity = 1,
   hoverHighlight = true,
   focus = null,
   depth = 1,
   persistKey,
+  snapshot,
+  onLayoutStable,
+  onLayoutError,
   nodeColor,
+  onDraw,
   onNodeActivate,
+  onNodePointerDown,
+  onNodeContextMenu,
   className,
   style,
   background,
   children,
   ...props
 }: MeshGraphProps) {
-  const [layout, setLayoutState] = useState<MeshLayout>({
-    ...defaultMeshLayout,
-    ...defaultLayout,
-  });
-  const [communities, setCommunities] = useState(defaultCommunities);
+  const [layout, setLayout] = useControllable(
+    layoutProp,
+    { ...defaultMeshLayout, ...defaultLayout },
+    onLayoutChange,
+  );
+  const [communities, setCommunities] = useControllable(
+    communitiesProp,
+    defaultCommunities,
+    onCommunitiesChange,
+  );
   const [resolution, setResolution] = useState(defaultResolution);
   const [colorBy, setColorBy] = useState(defaultColorBy);
   const { glow = true, radar = true, images = true } = decorations ?? {};
-  const [frozen, setFrozen] = useState(
+  const [frozen, setFrozen] = useControllable(
+    frozenProp,
     () =>
-      (persistKey ? readSavedMesh(persistKey)?.frozen : undefined) ??
+      (typeof snapshot === "object" ? snapshot?.frozen : undefined) ??
+      (snapshot === undefined && persistKey
+        ? readSavedMesh(persistKey)?.frozen
+        : undefined) ??
       defaultFrozen ??
       false,
+    onFrozenChange,
   );
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const probeRef = useRef<HTMLSpanElement>(null);
   const viewRef = useRef<MeshView | null>(null);
+  const restored = useRef(snapshot);
   const options: MeshViewOptions = {
     layout,
     communities,
     resolution,
     colorBy,
     decorations: { glow, radar, images },
-    frozen,
+    frozen:
+      frozenProp === undefined &&
+      restored.current !== snapshot &&
+      snapshot &&
+      snapshot !== "loading"
+        ? snapshot.frozen
+        : frozen,
     search,
+    matches,
+    match,
     searchMode,
+    highlight,
+    follow,
     sizeBy,
     labels,
+    labelDensity,
     hoverHighlight,
     focus,
     depth,
     persistKey,
+    snapshot,
     nodeColor,
+    onDraw,
     onNodeActivate,
+    onNodePointerDown,
+    onNodeContextMenu,
+    onLayoutStable,
+    onLayoutError,
   };
   const optionsRef = useRef(options);
 
   useLayoutEffect(() => {
     optionsRef.current = options;
     viewRef.current?.setOptions(options);
+  });
+
+  // A restored snapshot brings its freeze state.
+  useLayoutEffect(() => {
+    if (restored.current === snapshot) return;
+    restored.current = snapshot;
+    if (snapshot && snapshot !== "loading") setFrozen(snapshot.frozen);
   });
 
   useLayoutEffect(() => {
@@ -190,15 +313,44 @@ export function MeshGraph({
     viewRef.current = view;
     return () => {
       viewRef.current = null;
-      view.dispose();
-      engine.dispose();
+      try {
+        view.dispose();
+      } finally {
+        engine.dispose();
+      }
     };
   }, [store, persistKey]);
+
+  const fit = () => {
+    viewRef.current?.flush();
+    store.fitView({ animate: true });
+  };
+  const rearrange = () => viewRef.current?.rearrange();
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      fit,
+      rearrange,
+      flush: () => viewRef.current?.flush(),
+      snapshot: () => viewRef.current?.snapshot() ?? null,
+      inspect: () =>
+        viewRef.current?.inspect() ?? {
+          state: "loading",
+          positions: {},
+          viewport: store.getState().viewport,
+        },
+      nodeAt: (x, y) => viewRef.current?.nodeAt(x, y) ?? null,
+      getNodePosition: (id) => viewRef.current?.position(id) ?? null,
+      redraw: () => viewRef.current?.invalidate(),
+    }),
+    [store],
+  );
 
   const controller: MeshController = {
     store,
     layout,
-    setLayout: (next) => validMeshLayout(next) && setLayoutState(next),
+    setLayout: (next) => validMeshLayout(next) && setLayout(next),
     frozen,
     setFrozen,
     communities,
@@ -207,11 +359,8 @@ export function MeshGraph({
     setResolution,
     colorBy,
     setColorBy,
-    rearrange: () => viewRef.current?.rearrange(),
-    fit: () => {
-      viewRef.current?.flush();
-      store.fitView({ animate: true });
-    },
+    rearrange,
+    fit,
     togglePin: (ids) => {
       const set = new Set(ids);
       store.setNodes((all) =>

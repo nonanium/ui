@@ -35,7 +35,11 @@ export class MeshEngine {
   radius: Float64Array = new Float64Array(0);
   // False while freshly rearranged positions are pending.
   ready = false;
+  // False while the layout is still moving.
+  settled = true;
   onTick: (settled: boolean) => void = () => {};
+  // `recovered` is true when the layout moved to the main thread and keeps running.
+  onError: (error: Error, recovered: boolean) => void = () => {};
 
   private scope: MeshRuntimeScope | null = null;
   private worker: Worker | null = null;
@@ -43,11 +47,13 @@ export class MeshEngine {
   private graph: Omit<MeshGraphInput, "ids"> | null = null;
   private frozen = false;
   private paused = false;
+  private suspended = false;
   private held = new Map<number, boolean>();
   private revision = 0;
   private request = 0;
   private acknowledged = 0;
   private disposed = false;
+  private failed = false;
 
   constructor() {
     let url: string | undefined;
@@ -67,13 +73,38 @@ export class MeshEngine {
         }
         this.receive(data);
       };
-      worker.onerror = () => this.fallback();
+      worker.onerror = (event) => {
+        if (this.worker === worker)
+          this.fail(new Error(event.message || "Layout worker failed"));
+      };
+      worker.onmessageerror = () => {
+        if (this.worker === worker)
+          this.fail(new Error("Could not read the layout worker response"));
+      };
       this.worker = worker;
-    } catch {
-      this.fallback();
+    } catch (error) {
+      this.fail(error);
     } finally {
       if (url) URL.revokeObjectURL(url);
     }
+  }
+
+  private fail(cause: unknown) {
+    if (this.disposed) return;
+    const error = cause instanceof Error ? cause : new Error(String(cause));
+    if (this.scope) {
+      this.failed = true;
+      this.settled = true;
+    } else {
+      this.fallback();
+      if (this.failed) return;
+    }
+    // Notify outside the runtime and after the view has installed its handler.
+    const recovered = !this.failed;
+    queueMicrotask(() => {
+      if (!this.disposed && (!recovered || !this.failed))
+        this.onError(error, recovered);
+    });
   }
 
   private fallback() {
@@ -83,12 +114,16 @@ export class MeshEngine {
     clearTimeout(this.watchdog);
     const scope: MeshRuntimeScope = {
       onmessage: null,
-      postMessage: (message) => this.receive(message),
+      postMessage: (message) => {
+        if (message.type === "error") this.fail(new Error(message.message));
+        else if (message.type === "tick")
+          queueMicrotask(() => this.receive(message));
+      },
     };
     meshRuntime(scope, 6);
     this.scope = scope;
     if (!this.graph) return;
-    this.send({ type: "pause", paused: this.paused });
+    this.send({ type: "pause", paused: this.paused || this.suspended });
     this.send({ type: "freeze", frozen: this.frozen });
     this.send({
       type: "graph",
@@ -110,6 +145,7 @@ export class MeshEngine {
   }
 
   private receive(data: MeshRuntimeMessage) {
+    if (data.type === "error") return this.fail(new Error(data.message));
     if (
       this.disposed ||
       data.type !== "tick" ||
@@ -119,6 +155,7 @@ export class MeshEngine {
     this.x = data.x;
     this.y = data.y;
     this.ready = true;
+    this.settled = data.settled;
     if (data.settled)
       for (const [index, released] of this.held)
         if (released) this.held.delete(index);
@@ -127,16 +164,25 @@ export class MeshEngine {
 
   private send(message: Record<string, unknown>) {
     if (this.disposed) return;
+    if (message.type === "graph") this.failed = false;
+    if (!this.failed && message.type !== "pause") this.settled = false;
     const data = { ...message, revision: this.revision };
     if (this.scope) return this.scope.onmessage?.({ data });
-    this.worker!.postMessage({ ...data, request: ++this.request });
-    this.watch();
+    try {
+      this.worker!.postMessage({ ...data, request: ++this.request });
+      this.watch();
+    } catch (error) {
+      this.fail(error);
+    }
   }
 
   private watch() {
     // Track command progress, not ticks, and leave the timeout armed while work is pending.
     if (!this.watchdog && this.acknowledged < this.request)
-      this.watchdog = window.setTimeout(() => this.fallback(), 4000);
+      this.watchdog = window.setTimeout(
+        () => this.fail(new Error("Layout worker stopped responding")),
+        4000,
+      );
   }
 
   setGraph({ ids, ...graph }: MeshGraphInput) {
@@ -215,7 +261,14 @@ export class MeshEngine {
   pause(paused: boolean) {
     if (this.paused === paused) return;
     this.paused = paused;
-    this.send({ type: "pause", paused });
+    if (!this.suspended) this.send({ type: "pause", paused });
+  }
+
+  // Holds the layout still, e.g. during a drag with reduced motion; separate from pause.
+  suspend(suspended: boolean) {
+    if (this.suspended === suspended) return;
+    this.suspended = suspended;
+    if (!this.paused) this.send({ type: "pause", paused: suspended });
   }
 
   dispose() {

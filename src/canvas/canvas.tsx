@@ -78,6 +78,8 @@ export type CanvasProps<N = unknown, E = unknown> = {
   nodeLayers?: boolean;
   // Background drag pans (shift-drag selects); false swaps the two.
   panOnDrag?: boolean;
+  // False leaves left-button background drags to the app (no pan, marquee or deselect), e.g. for lasso tools.
+  backgroundDrag?: boolean;
   wheelMode?: "pan" | "zoom";
   fitViewOnMount?: boolean;
   children?: ReactNode;
@@ -104,6 +106,7 @@ export function Canvas<N, E>({
   background,
   nodeLayers = true,
   panOnDrag = true,
+  backgroundDrag = true,
   wheelMode = "pan",
   fitViewOnMount = false,
   className,
@@ -347,6 +350,7 @@ export function Canvas<N, E>({
       return;
     }
 
+    if (!backgroundDrag) return;
     if (event.shiftKey === panOnDrag) {
       const base = additive ? state.selection.nodes : new Set<string>();
       if (!additive) store.clearSelection();

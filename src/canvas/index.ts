@@ -31,6 +31,7 @@ export {
   meshLinkDistance,
   meshLinkStrength,
   meshRadius,
+  meshWeight,
   validMeshLayout,
   type MeshEdgeData,
   type MeshLayout,
@@ -52,8 +53,13 @@ export {
   meshCategoryColor,
   useMesh,
   type MeshDecorations,
+  type MeshDrawFrame,
+  type MeshGraphHandle,
   type MeshGraphProps,
+  type MeshInspection,
+  type MeshNode,
   type MeshNodeData,
+  type MeshSnapshot,
 } from "./mesh/mesh.js";
 export {
   addRoutePart,

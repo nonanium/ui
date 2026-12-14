@@ -1,5 +1,5 @@
 import type { CanvasStore } from "../store.js";
-import type { CanvasEdge, CanvasNode } from "../types.js";
+import type { CanvasEdge, CanvasNode, Point, Viewport } from "../types.js";
 import { drawGlow, drawRadar, MeshArtwork } from "./art.js";
 import { detectMeshCommunities } from "./communities.js";
 import type { MeshEngine } from "./engine.js";
@@ -8,6 +8,7 @@ import {
   meshRadius,
   meshRanking,
   meshSimilarity,
+  meshWeight,
   type MeshEdgeData,
   type MeshLayout,
 } from "./simulation.js";
@@ -35,6 +36,31 @@ export type MeshStore = CanvasStore<MeshNodeData, MeshEdgeData>;
 export type MeshNode = CanvasNode<MeshNodeData>;
 type MeshEdge = CanvasEdge<MeshEdgeData>;
 
+// Positions are node centres in world space.
+export type MeshSnapshot = {
+  positions: Record<string, [number, number]>;
+  pinned: string[];
+  frozen: boolean;
+  viewport?: Viewport;
+};
+
+export type MeshInspection = {
+  state: "loading" | "dragging" | "frozen" | "solving" | "idle";
+  positions: Record<string, [number, number]>;
+  viewport: Viewport;
+};
+
+// World-space drawing context for overlays; `layer` is "under" (below the dots) or "over".
+export type MeshDrawFrame = {
+  layer: "under" | "over";
+  zoom: number;
+  viewport: Viewport;
+  position: (id: string) => Point | null;
+  radius: (id: string) => number;
+  // Resolves any CSS colour, including variables, for the canvas.
+  color: (css: string) => string;
+};
+
 export type MeshViewOptions = {
   layout: MeshLayout;
   communities: boolean;
@@ -44,15 +70,26 @@ export type MeshViewOptions = {
   decorations: MeshDecorations;
   frozen: boolean;
   search: string;
+  matches?: ReadonlySet<string>;
+  match?: (node: MeshNode) => boolean;
   searchMode: "highlight" | "hide";
+  highlight?: ReadonlySet<string>;
+  follow?: string | null;
   sizeBy: "degree" | "uniform";
   labels: "auto" | "always" | "never";
+  labelDensity: number;
   hoverHighlight: boolean;
   focus: string | null;
   depth: number;
   persistKey?: string;
+  snapshot?: MeshSnapshot | null | "loading";
   nodeColor?: (node: MeshNode) => string | undefined;
-  onNodeActivate?: (node: MeshNode) => void;
+  onDraw?: (ctx: CanvasRenderingContext2D, frame: MeshDrawFrame) => void;
+  onNodeActivate?: (node: MeshNode, event: PointerEvent) => void;
+  onNodePointerDown?: (node: MeshNode, event: PointerEvent) => boolean | void;
+  onNodeContextMenu?: (node: MeshNode, event: MouseEvent) => void;
+  onLayoutStable?: (snapshot: MeshSnapshot) => void;
+  onLayoutError?: (error: Error, recovered: boolean) => void;
 };
 
 const categoryPalette = [
@@ -92,14 +129,12 @@ const DRAG_THRESHOLD = 4;
 const INTERACTIVE =
   "input, textarea, select, button, label, a[href], [contenteditable]:not([contenteditable='false']), [data-canvas-nodrag], [data-canvas-overlay]";
 
-type Saved = {
-  positions: Record<string, [number, number]>;
-  pinned: string[];
-  frozen: boolean;
-};
 const storageKey = (key: string) => `nonanium-mesh:v2:${key}`;
+const reducedMotion = () =>
+  typeof matchMedia === "function" &&
+  matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export function readSavedMesh(key: string): Saved | null {
+export function readSavedMesh(key: string): MeshSnapshot | null {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey(key)) ?? "null");
     if (
@@ -114,6 +149,9 @@ export function readSavedMesh(key: string): Saved | null {
       )
     )
       return null;
+    const v = saved.viewport;
+    if (v && !([v.x, v.y, v.zoom].every(Number.isFinite) && v.zoom > 0))
+      delete saved.viewport;
     return saved;
   } catch {
     return null;
@@ -197,6 +235,9 @@ export class MeshView {
   private et = new Int32Array(0);
   private adjStart = new Int32Array(1);
   private adj = new Int32Array(0);
+  // Adjacency over drawn edges, for hover and local graphs.
+  private shownStart = new Int32Array(1);
+  private shown = new Int32Array(0);
 
   // Visual state, rebuilt when options or topology change.
   private hidden = new Uint8Array(0);
@@ -204,6 +245,7 @@ export class MeshView {
   private degree = new Float64Array(0);
   private matched: Uint8Array | null = null;
   private forced = new Set<number>();
+  private highlighted = new Uint8Array(0);
   private labelWidth = new Map<string, number>();
 
   private hovered = -1;
@@ -222,6 +264,10 @@ export class MeshView {
   private syncing = false;
   private paused = false;
   private fitted = true;
+  // Set while a topology change waits for a loading snapshot; `before` is the last placed document.
+  private pending: { before?: readonly MeshNode[] } | null = null;
+  private lastSaved = "";
+  private lastReported = "";
   private cleanup: (() => void)[] = [];
   private font = "";
 
@@ -246,12 +292,26 @@ export class MeshView {
     this.colors = new Colors(probe);
     this.options = options;
     engine.onTick = (settled) => this.tick(settled);
+    engine.onError = (error, recovered) =>
+      this.options.onLayoutError?.(error, recovered);
 
     this.nodes = store.getState().nodes;
     this.edges = store.getState().edges;
     engine.pause(document.hidden);
     engine.freeze(options.frozen);
-    this.place(options.persistKey ? readSavedMesh(options.persistKey) : null);
+    if (options.snapshot === "loading") {
+      this.pending = {};
+      engine.pause(true);
+      this.build(this.nodes, this.edges);
+    } else
+      this.place(
+        options.snapshot === undefined && options.persistKey
+          ? readSavedMesh(options.persistKey)
+          : (options.snapshot ?? null),
+        undefined,
+        undefined,
+        true,
+      );
 
     let previous = store.getState();
     this.cleanup.push(
@@ -261,10 +321,14 @@ export class MeshView {
         previous = next;
         if (next.nodes !== before.nodes || next.edges !== before.edges)
           this.documentChanged(next.nodes, next.edges);
+        if (next.size !== before.size) this.follow(false);
         if (next.viewport !== before.viewport) {
           this.lastViewport = performance.now();
           clearTimeout(this.busyTimer);
-          this.busyTimer = window.setTimeout(() => this.invalidate(), 220);
+          this.busyTimer = window.setTimeout(() => {
+            this.invalidate();
+            if (this.engine.settled && !this.drag) this.persist(false);
+          }, 220);
         }
         this.invalidate();
       }),
@@ -298,10 +362,16 @@ export class MeshView {
     };
     listen("pointerdown", (e) => this.pointerDown(e));
     listen("pointermove", (e) => this.pointerMove(e));
-    listen("pointerup", (e) => this.pointerUp(e, false));
-    listen("pointercancel", (e) => this.pointerUp(e, true));
-    listen("lostpointercapture", (e) => this.pointerUp(e, true));
+    listen("pointerup", (e) => this.pointerUp(e));
+    listen("pointercancel", (e) => this.pointerUp(e));
+    listen("lostpointercapture", (e) => this.pointerUp(e));
     listen("pointerleave", () => this.hover(-1));
+    listen("contextmenu", (e) => {
+      const handler = this.options.onNodeContextMenu;
+      if (!handler || this.ignore(e)) return;
+      const node = this.nodeAt(e.clientX, e.clientY);
+      if (node) handler(node, e);
+    });
     this.cleanup.push(() => {
       theme.disconnect();
       intersection.disconnect();
@@ -318,43 +388,60 @@ export class MeshView {
     for (const fn of this.cleanup) fn();
     this.artwork.dispose();
     this.flush();
-    this.persist();
+    this.persist(false);
   }
 
   setOptions(options: MeshViewOptions) {
     const old = this.options;
     this.options = options;
-    if (old.frozen !== options.frozen) {
-      this.engine.freeze(options.frozen);
-      this.persist();
-    }
-    if (
+    if (old.frozen !== options.frozen) this.engine.freeze(options.frozen);
+
+    const { snapshot } = options;
+    const restore =
+      old.snapshot !== snapshot && snapshot && snapshot !== "loading";
+    const pending = snapshot !== "loading" ? this.pending : null;
+    const regroup =
       old.communities !== options.communities ||
-      (options.communities && old.resolution !== options.resolution)
-    ) {
-      // Detected communities change the groups, so the graph is resent.
+      (options.communities && old.resolution !== options.resolution);
+    if (restore || pending || (regroup && !this.pending)) {
       this.endDrag();
-      this.place(null, undefined, 0.5);
-    } else if (old.layout !== options.layout)
-      this.engine.setLayout(
-        options.layout,
-        options.communities,
-        0.4,
-        old.layout.communityGap !== options.layout.communityGap ||
-          old.layout.nodeSpacing !== options.layout.nodeSpacing,
-      );
-    if (
-      old.search !== options.search ||
-      old.searchMode !== options.searchMode ||
-      old.focus !== options.focus ||
-      old.depth !== options.depth ||
-      old.sizeBy !== options.sizeBy
-    )
-      this.engine.setRadius(this.derive());
+      this.pending = null;
+      if (restore) {
+        this.lastTap = null;
+        this.place(snapshot, undefined, undefined, true);
+      } else this.place(null, pending?.before, regroup ? 0.5 : undefined);
+    } else {
+      if (regroup) this.build(this.nodes, this.edges);
+      if (!this.pending && old.layout !== options.layout)
+        this.engine.setLayout(
+          options.layout,
+          options.communities,
+          0.4,
+          old.layout.communityGap !== options.layout.communityGap ||
+            old.layout.nodeSpacing !== options.layout.nodeSpacing,
+        );
+      if (
+        !regroup &&
+        (old.search !== options.search ||
+          old.matches !== options.matches ||
+          old.match !== options.match ||
+          old.highlight !== options.highlight ||
+          old.searchMode !== options.searchMode ||
+          old.focus !== options.focus ||
+          old.depth !== options.depth ||
+          old.sizeBy !== options.sizeBy)
+      ) {
+        const radius = this.derive();
+        if (!this.pending) this.engine.setRadius(radius);
+      }
+    }
+    this.engine.pause(this.paused || document.hidden || !!this.pending);
+    if (old.follow !== options.follow) this.follow(true);
     this.invalidate();
   }
 
   rearrange() {
+    if (this.pending) return;
     this.endDrag();
     this.fitted = false;
     this.engine.rearrange();
@@ -366,7 +453,7 @@ export class MeshView {
     this.syncTimer = 0;
     this.lastSync = performance.now();
     const { x, y, radius, ready } = this.engine;
-    if (!ready || x.length !== this.nodes.length) return;
+    if (!ready || this.pending || x.length !== this.nodes.length) return;
     let changed = false;
     const nodes = this.nodes.map((node, i) => {
       const size = radius[i] * 2;
@@ -386,6 +473,74 @@ export class MeshView {
     this.syncing = true;
     this.store.setNodes(nodes, { history: false });
     this.syncing = false;
+  }
+
+  private positions() {
+    const { x, y } = this.engine;
+    return Object.fromEntries(
+      this.nodes.map((n, i) => [
+        n.id,
+        [Math.round(x[i] * 10) / 10, Math.round(y[i] * 10) / 10],
+      ]),
+    ) as Record<string, [number, number]>;
+  }
+
+  private placed() {
+    const { x, ready } = this.engine;
+    return ready && !this.pending && x.length === this.nodes.length;
+  }
+
+  snapshot(): MeshSnapshot | null {
+    if (!this.placed()) return null;
+    return {
+      positions: this.positions(),
+      pinned: this.nodes.filter((n) => n.data.pinned).map((n) => n.id),
+      frozen: this.options.frozen,
+      viewport: this.store.getState().viewport,
+    };
+  }
+
+  inspect(): MeshInspection {
+    const placed = this.placed();
+    return {
+      state: !placed
+        ? "loading"
+        : this.drag?.moved
+          ? "dragging"
+          : this.options.frozen
+            ? "frozen"
+            : this.engine.settled
+              ? "idle"
+              : "solving",
+      positions: placed ? this.positions() : {},
+      viewport: this.store.getState().viewport,
+    };
+  }
+
+  // Node centre in world space.
+  position(id: string): Point | null {
+    const i = this.engine.index.get(id);
+    if (i === undefined || !this.placed()) return null;
+    return { x: this.engine.x[i], y: this.engine.y[i] };
+  }
+
+  // Closest drawn node under a client (viewport) point.
+  nodeAt(clientX: number, clientY: number) {
+    if (!this.placed() || this.overview) return null;
+    const index = this.indexAt(this.local({ clientX, clientY }));
+    return index >= 0 ? this.nodes[index] : null;
+  }
+
+  // Keeps the followed node centred while it moves.
+  private follow(animate: boolean) {
+    const id = this.options.follow;
+    const point = id ? this.position(id) : null;
+    if (!point || this.drag?.moved) return;
+    const { viewport: v, size } = this.store.getState();
+    const dx = size.width / 2 - (point.x * v.zoom + v.x);
+    const dy = size.height / 2 - (point.y * v.zoom + v.y);
+    if (Math.hypot(dx, dy) < 0.5) return;
+    this.store.centerOn(point, { animate });
   }
 
   // ---- Topology ----
@@ -432,25 +587,34 @@ export class MeshView {
       });
       this.groupNames = [...groupIndex.keys()];
     }
-    const start = new Int32Array(nodes.length + 1);
-    edges.forEach((_, k) => {
-      if (this.es[k] < 0 || this.et[k] < 0) return;
-      start[this.es[k] + 1]++;
-      start[this.et[k] + 1]++;
-    });
-    for (let i = 0; i < nodes.length; i++) start[i + 1] += start[i];
-    const fill = start.slice(0, nodes.length);
-    const adj = new Int32Array(start[nodes.length]);
-    edges.forEach((_, k) => {
-      const [a, b] = [this.es[k], this.et[k]];
-      if (a < 0 || b < 0) return;
-      adj[fill[a]++] = b;
-      adj[fill[b]++] = a;
-    });
-    this.adjStart = start;
-    this.adj = adj;
+    [this.adjStart, this.adj] = this.adjacency(() => true);
+    [this.shownStart, this.shown] = this.adjacency(
+      (k) => edges[k].data?.shown !== false,
+    );
     this.derive();
     this.nameGroups();
+  }
+
+  // Compressed adjacency over the edges that pass `keep`.
+  private adjacency(keep: (k: number) => boolean) {
+    const n = this.nodes.length;
+    const { es, et } = this;
+    const edges = [...es.keys()].filter(
+      (k) => es[k] >= 0 && et[k] >= 0 && keep(k),
+    );
+    const start = new Int32Array(n + 1);
+    for (const k of edges) {
+      start[es[k] + 1]++;
+      start[et[k] + 1]++;
+    }
+    for (let i = 0; i < n; i++) start[i + 1] += start[i];
+    const fill = start.slice(0, n);
+    const adj = new Int32Array(start[n]);
+    for (const k of edges) {
+      adj[fill[es[k]]++] = et[k];
+      adj[fill[et[k]]++] = es[k];
+    }
+    return [start, adj] as const;
   }
 
   // Name detected groups from the full layout graph, not the current search or focus.
@@ -474,6 +638,7 @@ export class MeshView {
       hub: -1,
     }));
     nodes.forEach((node, i) => {
+      if (group[i] < 0) return;
       const community = groups[group[i]];
       community.size++;
       const key = node.data.group ?? node.data.category;
@@ -493,11 +658,12 @@ export class MeshView {
     });
   }
 
-  // Sends the graph to the engine; unknown nodes start at the mean of their placed neighbours.
+  // A restore overrides live and store positions; topology changes keep existing positions.
   private place(
-    saved: Saved | null,
+    saved: MeshSnapshot | null,
     before?: readonly MeshNode[],
     reheat?: number,
+    restore = false,
   ) {
     const { nodes, edges, options, engine } = this;
     const previous = engine.index;
@@ -509,36 +675,38 @@ export class MeshView {
     const y = new Float64Array(n);
     const placed = new Uint8Array(n);
     const pinned = new Uint8Array(n);
-    const savedPins = saved ? new Set(saved.pinned) : null;
+    const savedPins = new Set(saved?.pinned);
     const missing: number[] = [];
     nodes.forEach((node, i) => {
       const old = previous.get(node.id);
+      const live = engine.ready && old !== undefined;
+      const prior = old === undefined ? undefined : before?.[old];
+      const moved =
+        prior &&
+        (node.position.x !== prior.position.x ||
+          node.position.y !== prior.position.y);
       const p =
         saved && Object.hasOwn(saved.positions, node.id)
           ? saved.positions[node.id]
           : undefined;
-      if (engine.ready && old !== undefined && old < oldX.length) {
-        const prior = before?.[old];
-        const moved =
-          prior &&
-          (node.position.x !== prior.position.x ||
-            node.position.y !== prior.position.y);
-        const r = (node.width ?? engine.radius[old] * 2) / 2;
-        x[i] = moved ? node.position.x + r : oldX[old];
-        y[i] = moved ? node.position.y + r : oldY[old];
-      } else if (p) {
-        x[i] = p[0];
-        y[i] = p[1];
+      const useSaved = p && (restore || (!live && node.width === undefined));
+      pinned[i] = (useSaved ? savedPins.has(node.id) : node.data.pinned)
+        ? 1
+        : 0;
+      if (useSaved) {
+        [x[i], y[i]] = p;
+      } else if (live && !moved) {
+        x[i] = oldX[old];
+        y[i] = oldY[old];
+      } else if (moved || node.width !== undefined) {
+        const width =
+          node.width ??
+          (old === undefined ? this.radius[i] : engine.radius[old]) * 2;
+        x[i] = node.position.x + width / 2;
+        y[i] = node.position.y + (node.height ?? width) / 2;
       } else return void missing.push(i);
       placed[i] = 1;
     });
-    if (savedPins)
-      nodes.forEach((node, i) => {
-        pinned[i] = (placed[i] ? savedPins.has(node.id) : node.data.pinned)
-          ? 1
-          : 0;
-      });
-    else nodes.forEach((node, i) => (pinned[i] = node.data.pinned ? 1 : 0));
 
     for (const i of missing) {
       let sx = 0;
@@ -569,8 +737,11 @@ export class MeshView {
       );
     const fresh = previous.size === 0;
     const scatter =
-      n > 0 && (fresh || !engine.ready) && placed.every((p) => !p);
-    if (fresh) this.fitted = false;
+      !saved && n > 0 && (fresh || !engine.ready) && placed.every((p) => !p);
+    if (restore && saved?.viewport) {
+      this.store.setViewport(saved.viewport);
+      this.fitted = true;
+    } else if (fresh) this.fitted = false;
     engine.setGraph({
       ids: nodes.map((n) => n.id),
       x,
@@ -589,14 +760,14 @@ export class MeshView {
       layout: options.layout,
       communities: options.communities,
       rearrange: scatter,
-      keepAlpha: !fresh,
+      keepAlpha: !fresh && !restore,
       reheat: scatter
         ? 0
         : (reheat ?? (before ? 0.45 : missing.length ? 0.3 : 0)),
       local:
         !fresh && missing.length && missing.length <= 48 ? missing : undefined,
     });
-    if (savedPins) {
+    if (saved && nodes.some((node, i) => !!node.data.pinned !== !!pinned[i])) {
       this.syncing = true;
       this.store.setNodes(
         nodes.map((node, i) =>
@@ -608,6 +779,7 @@ export class MeshView {
       );
       this.syncing = false;
       this.nodes = this.store.getState().nodes;
+      if (options.match && !options.matches) engine.setRadius(this.derive());
     }
   }
 
@@ -632,8 +804,16 @@ export class MeshView {
       this.lastTap = null;
       this.drawnCount = 0;
       this.drawnEdges = [];
-      return this.place(null, before);
+      const { snapshot } = this.options;
+      if (snapshot === "loading" || this.pending) {
+        this.pending ??= { before };
+        this.engine.pause(true);
+        // Placement waits for the snapshot; derived state still follows the document.
+        return this.build(nodes, edges);
+      }
+      return this.place(snapshot ?? null, before);
     }
+    if (this.pending) return;
     let pins = false;
     let labels = false;
     let categories = false;
@@ -650,7 +830,8 @@ export class MeshView {
       if (node.data.label !== old.data.label) labels = true;
       if (node.data.category !== old.data.category) categories = true;
     });
-    if (labels) this.engine.setRadius(this.derive());
+    if (labels || (this.options.match && !this.options.matches))
+      this.engine.setRadius(this.derive());
     if (this.options.communities && (labels || categories)) this.nameGroups();
     if (pins)
       this.engine.setPins(
@@ -661,9 +842,13 @@ export class MeshView {
       const x = this.engine.x.slice();
       const y = this.engine.y.slice();
       for (const i of moved) {
-        const r = (nodes[i].width ?? this.engine.radius[i] * 2) / 2;
-        x[i] = nodes[i].position.x + r;
-        y[i] = nodes[i].position.y + r;
+        const {
+          position,
+          width = this.engine.radius[i] * 2,
+          height = width,
+        } = nodes[i];
+        x[i] = position.x + width / 2;
+        y[i] = position.y + height / 2;
       }
       this.engine.setPositions(x, y, moved.length <= 48 ? moved : null);
     }
@@ -674,10 +859,16 @@ export class MeshView {
     const { nodes, edges, options } = this;
     const n = nodes.length;
     const query = options.search.trim().toLowerCase();
-    this.matched = query
-      ? Uint8Array.from(nodes, (node) =>
-          node.data.label.toLowerCase().includes(query) ? 1 : 0,
-        )
+    const { matches, match } = options;
+    const test = matches
+      ? (node: MeshNode) => matches.has(node.id)
+      : match
+        ? match
+        : query
+          ? (node: MeshNode) => node.data.label.toLowerCase().includes(query)
+          : null;
+    this.matched = test
+      ? Uint8Array.from(nodes, (node) => (test(node) ? 1 : 0))
       : null;
     const hidden = new Uint8Array(n);
     const focus = options.focus
@@ -690,8 +881,8 @@ export class MeshView {
       for (let level = 0; level < options.depth; level++) {
         const next: number[] = [];
         for (const i of frontier)
-          for (let p = this.adjStart[i]; p < this.adjStart[i + 1]; p++) {
-            const j = this.adj[p];
+          for (let p = this.shownStart[i]; p < this.shownStart[i + 1]; p++) {
+            const j = this.shown[p];
             if (!hidden[j]) continue;
             hidden[j] = 0;
             next.push(j);
@@ -721,7 +912,7 @@ export class MeshView {
       radius.some((r, i) => r !== this.radius[i])
     )
       this.radius = radius;
-    // The 24 best-connected matches always show their label.
+    // Give the 24 best-connected matches priority in the label budget.
     this.forced = new Set(
       this.matched
         ? [...this.matched.keys()]
@@ -730,6 +921,10 @@ export class MeshView {
             .slice(0, 24)
         : [],
     );
+    const { highlight } = options;
+    this.highlighted = highlight?.size
+      ? Uint8Array.from(nodes, (node) => (highlight.has(node.id) ? 1 : 0))
+      : new Uint8Array(n);
     return this.radius;
   }
 
@@ -737,11 +932,14 @@ export class MeshView {
 
   private tick(settled: boolean) {
     this.invalidate();
+    if (this.pending) return;
+    this.follow(false);
     if (settled) {
       this.flush();
-      if (!this.fitted) {
+      if (!this.fitted && this.nodes.length) {
         this.fitted = true;
-        this.store.fitView({ animate: true });
+        if (!this.position(this.options.follow ?? ""))
+          this.store.fitView({ animate: true });
       }
       if (!this.drag) this.persist();
     } else if (!this.syncTimer)
@@ -754,31 +952,30 @@ export class MeshView {
   private setPaused(offscreen: boolean) {
     this.paused = offscreen;
     const pause = offscreen || document.hidden;
-    this.engine.pause(pause);
+    this.engine.pause(pause || !!this.pending);
     if (pause) {
       cancelAnimationFrame(this.frame);
       this.frame = 0;
     } else this.invalidate();
   }
 
-  private persist() {
-    const key = this.options.persistKey;
-    const { x, y, ready } = this.engine;
-    if (!key || !ready || x.length !== this.nodes.length || !x.length) return;
-    const saved: Saved = {
-      positions: Object.fromEntries(
-        this.nodes.map((n, i) => [
-          n.id,
-          [Math.round(x[i] * 10) / 10, Math.round(y[i] * 10) / 10],
-        ]),
-      ),
-      pinned: this.nodes.filter((n) => n.data.pinned).map((n) => n.id),
-      frozen: this.options.frozen,
-    };
-    try {
-      localStorage.setItem(storageKey(key), JSON.stringify(saved));
-    } catch {
-      // Layout still works when storage is disabled or full.
+  // Saves to `persistKey` and reports to `onLayoutStable`, skipping unchanged snapshots.
+  private persist(report = true) {
+    const { persistKey, onLayoutStable } = this.options;
+    if (!persistKey && !(report && onLayoutStable)) return;
+    const snapshot = this.snapshot();
+    if (!snapshot) return;
+    const json = JSON.stringify(snapshot);
+    if (persistKey && this.nodes.length && json !== this.lastSaved)
+      try {
+        localStorage.setItem(storageKey(persistKey), json);
+        this.lastSaved = json;
+      } catch {
+        // Layout still works when storage is disabled or full.
+      }
+    if (report && onLayoutStable && json !== this.lastReported) {
+      this.lastReported = json;
+      onLayoutStable(snapshot);
     }
   }
 
@@ -792,13 +989,15 @@ export class MeshView {
     };
   }
 
-  private nodeAt(point: { x: number; y: number }) {
+  private indexAt(point: { x: number; y: number }) {
+    if (!this.placed()) return -1;
     const { x: vx, y: vy, zoom } = this.store.getState().viewport;
     const { x, y } = this.engine;
     let best = -1;
     let bestDistance = Infinity;
     for (let k = 0; k < this.drawnCount; k++) {
       const i = this.drawn[k];
+      if (this.hidden[i]) continue;
       const dx = x[i] * zoom + vx - point.x;
       const dy = y[i] * zoom + vy - point.y;
       const reach = Math.max(this.radius[i] * zoom, 2) + 4;
@@ -815,6 +1014,7 @@ export class MeshView {
     const { x: vx, y: vy, zoom } = this.store.getState().viewport;
     const { x, y } = this.engine;
     for (const k of this.drawnEdges) {
+      if (this.hidden[this.es[k]] || this.hidden[this.et[k]]) continue;
       const ax = x[this.es[k]] * zoom + vx;
       const ay = y[this.es[k]] * zoom + vy;
       const bx = x[this.et[k]] * zoom + vx;
@@ -847,6 +1047,7 @@ export class MeshView {
   private pointerDown(event: PointerEvent) {
     if (
       !this.engine.ready ||
+      this.pending ||
       this.drag ||
       event.button !== 0 ||
       this.ignore(event)
@@ -864,7 +1065,7 @@ export class MeshView {
       }
       return;
     }
-    const index = this.nodeAt(point);
+    const index = this.indexAt(point);
     const additive = event.shiftKey || event.metaKey || event.ctrlKey;
     if (index < 0) {
       const edge = this.edgeAt(point);
@@ -877,6 +1078,7 @@ export class MeshView {
       );
       return;
     }
+    const node = this.nodes[index];
     event.preventDefault();
     this.root.focus({ preventScroll: true });
     // Double activation is detected here, since cancelled pointerdowns don't reliably produce dblclick.
@@ -885,10 +1087,12 @@ export class MeshView {
     this.lastTap = { index, time: now };
     if (tap && tap.index === index && now - tap.time < 400) {
       this.lastTap = null;
-      this.options.onNodeActivate?.(this.nodes[index]);
+      this.options.onNodeActivate?.(node, event);
       return;
     }
-    const id = this.nodes[index].id;
+    // Activation comes first so modified double clicks still work when the app claims presses.
+    if (this.options.onNodePointerDown?.(node, event) === true) return;
+    const id = node.id;
     const selection = this.store.getState().selection.nodes;
     if (additive) {
       this.store.select({ nodes: new Set([id]) }, "toggle");
@@ -914,7 +1118,7 @@ export class MeshView {
     if (!drag) {
       if (event.buttons || this.overview || this.ignore(event))
         return this.hover(-1);
-      return this.hover(this.nodeAt(this.local(event)));
+      return this.hover(this.indexAt(this.local(event)));
     }
     if (event.pointerId !== drag.pointer) return;
     event.preventDefault();
@@ -930,6 +1134,8 @@ export class MeshView {
     if (start) {
       drag.moved = true;
       this.lastTap = null;
+      // Reduced motion: only the dragged node moves until release.
+      if (reducedMotion()) this.engine.suspend(true);
       this.flush();
       this.store.commit();
       this.store.setDragging([this.nodes[drag.index].id]);
@@ -943,14 +1149,14 @@ export class MeshView {
     this.invalidate();
   }
 
-  private pointerUp(event: PointerEvent, cancelled: boolean) {
+  private pointerUp(event: PointerEvent) {
     const drag = this.drag;
     if (!drag || event.pointerId !== drag.pointer) return;
     event.preventDefault();
     this.endDrag();
     if (!drag.moved) return;
     this.flush();
-    if (cancelled || this.options.frozen) this.persist();
+    this.persist();
   }
 
   private endDrag() {
@@ -961,6 +1167,7 @@ export class MeshView {
     if (this.root.hasPointerCapture(drag.pointer))
       this.root.releasePointerCapture(drag.pointer);
     if (drag.moved) {
+      this.engine.suspend(false);
       this.engine.release(drag.index);
       this.store.setDragging([]);
     }
@@ -1022,7 +1229,7 @@ export class MeshView {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const { x, y } = engine;
     const n = nodes.length;
-    if (!engine.ready || x.length !== n || !width || !height) return;
+    if (!this.placed() || !width || !height) return;
 
     const { x: vx, y: vy, zoom } = state.viewport;
     this.overview =
@@ -1040,7 +1247,12 @@ export class MeshView {
     const selection = state.selection;
     const picked = new Uint8Array(n);
     for (let i = 0; i < n; i++)
-      if (selection.nodes.has(nodes[i].id) || this.matched?.[i]) picked[i] = 1;
+      if (
+        selection.nodes.has(nodes[i].id) ||
+        this.matched?.[i] ||
+        this.highlighted[i]
+      )
+        picked[i] = 1;
     this.edges.forEach((edge, k) => {
       if (!selection.edges.has(edge.id)) return;
       if (this.es[k] >= 0) picked[this.es[k]] = 1;
@@ -1052,8 +1264,12 @@ export class MeshView {
     if (options.hoverHighlight && hovered >= 0) {
       lit = new Uint8Array(n);
       lit[hovered] = 1;
-      for (let p = this.adjStart[hovered]; p < this.adjStart[hovered + 1]; p++)
-        lit[this.adj[p]] = 1;
+      for (
+        let p = this.shownStart[hovered];
+        p < this.shownStart[hovered + 1];
+        p++
+      )
+        lit[this.shown[p]] = 1;
     }
     const highlight =
       this.matched && options.searchMode === "highlight" ? this.matched : null;
@@ -1061,8 +1277,9 @@ export class MeshView {
     ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * vx, dpr * vy);
     ctx.lineCap = "round";
 
+    const frame = options.onDraw && this.drawFrame(zoom, state.viewport);
     if (this.overview && !this.drag)
-      return this.drawOverview(dpr, zoom, vx, vy, inView);
+      return this.drawOverview(dpr, zoom, vx, vy, inView, frame);
     this.bubbles = [];
 
     // Visible nodes, collected before drawing so decorations can sit under the dots.
@@ -1077,7 +1294,14 @@ export class MeshView {
     for (let k = 0; k < edges.length; k++) {
       const a = this.es[k];
       const b = this.et[k];
-      if (a < 0 || b < 0 || this.hidden[a] || this.hidden[b]) continue;
+      if (
+        a < 0 ||
+        b < 0 ||
+        this.hidden[a] ||
+        this.hidden[b] ||
+        edges[k].data?.shown === false
+      )
+        continue;
       if (
         Math.max(x[a], x[b]) < left ||
         Math.min(x[a], x[b]) > right ||
@@ -1088,7 +1312,7 @@ export class MeshView {
       this.drawnEdges.push(k);
       const data = edges[k].data;
       const selected = selection.edges.has(edges[k].id);
-      let width = 1 + meshSimilarity(data) * 2;
+      let width = 1 + meshWeight(data) * 2;
       let color: string;
       if (selected) {
         color = "var(--primary)";
@@ -1125,6 +1349,9 @@ export class MeshView {
       }
       ctx.stroke();
     }
+
+    ctx.globalAlpha = 1;
+    if (frame) this.drawOverlay("under", frame);
 
     const { glow, radar, images } = options.decorations;
     const art = glow || radar || images ? this.decorated(lit, hovered) : [];
@@ -1167,8 +1394,41 @@ export class MeshView {
       }
       ctx.stroke();
     }
+    if (frame) this.drawOverlay("over", frame);
 
     this.drawLabels(dpr, zoom, vx, vy, lit, hovered, charted);
+  }
+
+  private drawFrame(zoom: number, viewport: Viewport) {
+    const { engine } = this;
+    return {
+      zoom,
+      viewport,
+      position: (id: string) => this.position(id),
+      radius: (id: string) => {
+        const i = engine.index.get(id);
+        return i === undefined ? 0 : this.radius[i];
+      },
+      color: (css: string) => this.colors.get(css),
+    };
+  }
+
+  // The app's world-space overlay; state is restored so it cannot leak into the graph.
+  private drawOverlay(
+    layer: MeshDrawFrame["layer"],
+    frame: Omit<MeshDrawFrame, "layer">,
+  ) {
+    const draw = this.options.onDraw;
+    if (!draw) return;
+    const { ctx } = this;
+    ctx.save();
+    ctx.beginPath();
+    try {
+      draw(ctx, { ...frame, layer });
+    } finally {
+      ctx.restore();
+      ctx.beginPath();
+    }
   }
 
   // Nodes that get glow, radar and artwork: hovered and selected first, then matches and hubs.
@@ -1291,14 +1551,17 @@ export class MeshView {
     const selection = this.store.getState().selection.nodes;
     const busy =
       this.drag?.moved || performance.now() - this.lastViewport < 200;
-    const budget = busy ? LABEL_BUDGET_BUSY : LABEL_BUDGET;
+    const budget = Math.round(
+      (busy ? LABEL_BUDGET_BUSY : LABEL_BUDGET) *
+        Math.min(2, Math.max(0, options.labelDensity)),
+    );
     const candidates: { i: number; rank: number }[] = [];
     for (let k = 0; k < this.drawnCount; k++) {
       const i = this.drawn[k];
       const rank =
         i === hovered
           ? 4
-          : selection.has(nodes[i].id)
+          : selection.has(nodes[i].id) || this.highlighted[i]
             ? 3
             : this.forced.has(i) || lit?.[i]
               ? 2
@@ -1321,8 +1584,9 @@ export class MeshView {
     const solid = colors.get("var(--background)");
     const text = colors.get("var(--foreground)");
     let shown = 0;
-    for (const { i } of candidates) {
-      if (shown >= budget) break;
+    for (const { i, rank } of candidates) {
+      // Hovered, selected and highlighted labels sit outside the budget.
+      if (shown >= budget && rank < 3e6) break;
       const label = nodes[i].data.label;
       let w = this.labelWidth.get(label);
       if (w === undefined)
@@ -1367,7 +1631,7 @@ export class MeshView {
       ctx.fill();
       ctx.fillStyle = text;
       ctx.fillText(label, bx + bw / 2, by + bh / 2 + 0.5);
-      shown++;
+      if (rank < 3e6) shown++;
     }
     ctx.globalAlpha = 1;
   }
@@ -1379,6 +1643,7 @@ export class MeshView {
     vx: number,
     vy: number,
     inView: (i: number) => boolean,
+    frame?: Omit<MeshDrawFrame, "layer">,
   ) {
     const { ctx, engine, colors, nodes } = this;
     const { x, y } = engine;
@@ -1388,6 +1653,8 @@ export class MeshView {
     const count = new Float64Array(groups);
     this.drawnCount = 0;
     this.drawnEdges = [];
+    ctx.globalAlpha = 1;
+    if (frame) this.drawOverlay("under", frame);
     ctx.globalAlpha = 0.35;
     ctx.fillStyle = colors.get(mutedNode);
     ctx.beginPath();
@@ -1418,7 +1685,14 @@ export class MeshView {
     for (let k = 0; k < this.es.length; k++) {
       const a = this.es[k];
       const b = this.et[k];
-      if (a < 0 || b < 0 || this.hidden[a] || this.hidden[b]) continue;
+      if (
+        a < 0 ||
+        b < 0 ||
+        this.hidden[a] ||
+        this.hidden[b] ||
+        this.edges[k].data?.shown === false
+      )
+        continue;
       const ga = this.group[a];
       const gb = this.group[b];
       if (ga < 0 || gb < 0 || ga === gb) continue;
@@ -1493,6 +1767,7 @@ export class MeshView {
     this.bubbles = bubbles;
 
     ctx.globalAlpha = 1;
+    if (frame) this.drawOverlay("over", frame);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.font = `500 13px ${this.fontFamily()}`;
     ctx.textAlign = "center";

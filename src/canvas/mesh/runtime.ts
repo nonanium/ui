@@ -10,7 +10,8 @@ export type MeshRuntimeMessage =
       revision: number;
       settled: boolean;
     }
-  | { type: "ack"; request: number };
+  | { type: "ack"; request: number }
+  | { type: "error"; message: string };
 
 export type MeshRuntimeScope = {
   postMessage: (message: MeshRuntimeMessage, transfer?: Transferable[]) => void;
@@ -788,6 +789,8 @@ export function meshRuntime(scope: MeshRuntimeScope, chunkMs: number) {
   let placement: Generator<void, void> | null = null;
   let anchors: Generator<void, void> | null = null;
   let revision = 0;
+  // Set after an error, until a new graph arrives.
+  let broken = false;
   const released = new Set<number>();
 
   function post(settled: boolean) {
@@ -805,9 +808,25 @@ export function meshRuntime(scope: MeshRuntimeScope, chunkMs: number) {
     released.clear();
   }
 
+  function fail(error: unknown) {
+    if (timer !== null) clearTimeout(timer);
+    timer = placement = anchors = null;
+    broken = true;
+    const message = error instanceof Error ? error.message : String(error);
+    scope.postMessage({ type: "error", message });
+  }
+
   function loop() {
+    try {
+      step();
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  function step() {
     timer = null;
-    if (paused) return;
+    if (paused || broken) return;
     const start = now();
     if (placement || anchors) {
       do {
@@ -843,13 +862,25 @@ export function meshRuntime(scope: MeshRuntimeScope, chunkMs: number) {
   }
 
   function wake() {
-    if (!timer && !paused) timer = setTimeout(loop, 0);
+    if (!timer && !paused && !broken) timer = setTimeout(loop, 0);
   }
 
   scope.onmessage = ({ data }) => {
+    try {
+      receive(data);
+    } catch (error) {
+      fail(error);
+    }
+    // Lets the main thread know the worker is alive even when nothing moves.
+    scope.postMessage({ type: "ack", request: data.request });
+  };
+
+  function receive(data: any) {
+    if (broken && !["graph", "pause", "freeze"].includes(data.type)) return;
     revision = data.revision ?? revision;
     switch (data.type) {
       case "graph": {
+        broken = false;
         const s = createState(data.x.length, data.layout);
         s.x = data.x;
         s.y = data.y;
@@ -943,7 +974,5 @@ export function meshRuntime(scope: MeshRuntimeScope, chunkMs: number) {
         wake();
         break;
     }
-    // Lets the main thread know the worker is alive even when nothing moves.
-    scope.postMessage({ type: "ack", request: data.request });
-  };
+  }
 }
