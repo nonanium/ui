@@ -24,6 +24,10 @@ export default defineConfig({
         find: /^@nonanium\/ui\/excalidraw$/,
         replacement: `${uiSrc}/excalidraw/index.ts`,
       },
+      {
+        find: /^@nonanium\/ui\/canvas$/,
+        replacement: `${uiSrc}/canvas/index.ts`,
+      },
       { find: /^@nonanium\/ui$/, replacement: `${uiSrc}/index.ts` },
     ],
     dedupe: ["react", "react-dom"],

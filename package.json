@@ -95,6 +95,11 @@
             "import": "./dist/excalidraw/index.js",
             "default": "./dist/excalidraw/index.js"
         },
+        "./canvas": {
+            "types": "./dist/canvas/index.d.ts",
+            "import": "./dist/canvas/index.js",
+            "default": "./dist/canvas/index.js"
+        },
         "./node": {
             "types": "./dist/node.d.ts",
             "import": "./dist/node.js",

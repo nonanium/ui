@@ -43,6 +43,8 @@ import {
   type OnboardingStep,
 } from "@nonanium/ui";
 
+import { CanvasShowcase } from "./CanvasShowcase";
+import { MeshShowcase, RouteShowcase } from "./GraphShowcase";
 import { ExcalidrawShowcase } from "./ExcalidrawShowcase";
 import { MarkdownShowcase } from "./MarkdownShowcase";
 import { SettingsShowcase } from "./SettingsShowcase";
@@ -299,6 +301,9 @@ export default function App() {
           <EmojiPickerShowcase />
           <MarkdownShowcase />
           <ExcalidrawShowcase />
+          <CanvasShowcase />
+          <MeshShowcase />
+          <RouteShowcase />
         </div>
       </SidebarInset>
     </SidebarProvider>

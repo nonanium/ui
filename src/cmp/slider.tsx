@@ -1,10 +1,10 @@
-import { useInteractionSoundHandlers, type SoundProps } from "../sounds";
+import { useInteractionSoundHandlers, type SoundProps } from "../sounds.js";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useId, type ComponentProps, type ReactNode } from "react";
 import { Slider as SliderPrimitive } from "@base-ui/react/slider";
 
-import { cn } from "../lib/utils";
-import { Label } from "./label";
+import { cn } from "../lib/utils.js";
+import { Label } from "./label.js";
 
 function Slider({
   className,

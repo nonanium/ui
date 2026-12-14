@@ -1,9 +1,9 @@
 import * as React from "react";
-import { useInteractionSound, type SoundProps } from "../sounds";
+import { useInteractionSound, type SoundProps } from "../sounds.js";
 import { cva, type VariantProps } from "class-variance-authority";
 
-import { cn } from "../lib/utils";
-import { controlVariantClasses } from "./control-variants";
+import { cn } from "../lib/utils.js";
+import { controlVariantClasses } from "./control-variants.js";
 import { ChevronDownIcon } from "lucide-react";
 
 const nativeSelectVariants = cva(

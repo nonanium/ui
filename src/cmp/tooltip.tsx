@@ -1,9 +1,9 @@
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip";
 import type { ReactElement, ReactNode } from "react";
 
-import { cn } from "../lib/utils";
-import { anchoredOverlayRecipes } from "./control-variants";
-import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area";
+import { cn } from "../lib/utils.js";
+import { anchoredOverlayRecipes } from "./control-variants.js";
+import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area.js";
 
 function TooltipProvider({
   delay = 0,
