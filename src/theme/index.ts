@@ -7,4 +7,5 @@ export * from "./presets";
 export * from "./Provider";
 export * from "./BaseThemeSelector";
 export * from "./OnboardingPage";
+export * from "./pickers/ColorPicker.js";
 export * from "./pickers/StylePicker";

@@ -1,10 +1,10 @@
 import { useState, type PointerEvent, type ReactNode } from "react";
 import { RotateCcw } from "lucide-react";
 
-import { Button } from "../../cmp/button";
-import { Input } from "../../cmp/input";
-import { Popover, PopoverContent, PopoverTrigger } from "../../cmp/popover";
-import { cn } from "../../lib/utils";
+import { Button } from "../../cmp/button.js";
+import { Input } from "../../cmp/input.js";
+import { Popover, PopoverContent, PopoverTrigger } from "../../cmp/popover.js";
+import { cn } from "../../lib/utils.js";
 import {
   COLOR_PICKER_FALLBACK,
   hsvaToRgba,
@@ -12,7 +12,7 @@ import {
   rgbaToHex,
   rgbaToHsva,
   type HsvaColor,
-} from "../utils";
+} from "../utils.js";
 
 const CHECKERBOARD =
   "repeating-conic-gradient(color-mix(in srgb,var(--foreground) 18%,transparent) 0 25%,transparent 0 50%) 0 0/8px 8px";
@@ -88,22 +88,28 @@ function Thumb({ x, y, color }: { x: number; y: number; color: string }) {
   );
 }
 
-function ColorEditor({
+/** Inline picker for hosts that supply their own trigger and popover. */
+export function ColorPicker({
   initial,
-  palette,
+  palette = [],
+  allowAlpha = true,
   onColorChange,
 }: {
   initial: HsvaColor;
-  palette: { color: string; label: string }[];
+  allowAlpha?: boolean;
+  palette?: { color: string; label: string }[];
   onColorChange: (color: string) => void;
 }) {
-  const [hsva, setHsva] = useState(initial);
+  const [selected, setSelected] = useState(() =>
+    allowAlpha ? initial : { ...initial, a: 1 },
+  );
+  const hsva = allowAlpha ? selected : { ...selected, a: 1 };
   const hex = rgbaToHex(hsvaToRgba(hsva));
   const [draft, setDraft] = useState<string | null>(null);
   const opaque = rgbaToHex(hsvaToRgba({ ...hsva, a: 1 }));
 
   const change = (next: HsvaColor) => {
-    setHsva(next);
+    setSelected(next);
     setDraft(null);
     onColorChange(rgbaToHex(hsvaToRgba(next)));
   };
@@ -117,7 +123,7 @@ function ColorEditor({
     const [r, g, b, a = 255] = (full.match(/../g) ?? []).map((pair) =>
       Number.parseInt(pair, 16),
     );
-    change(rgbaToHsva({ r, g, b, a: a / 255 }));
+    change(rgbaToHsva({ r, g, b, a: allowAlpha ? a / 255 : 1 }));
   };
 
   return (
@@ -143,44 +149,56 @@ function ColorEditor({
       >
         <Thumb x={hsva.h / 360} y={0.5} color={`hsl(${hsva.h} 100% 50%)`} />
       </DragSurface>
-      <DragSurface
-        className="h-3 w-full rounded-full"
-        style={{
-          background: `linear-gradient(to right,transparent,${opaque}),${CHECKERBOARD}`,
-        }}
-        position={{ x: hsva.a, y: 0.5 }}
-        onDrag={({ x }) => change({ ...hsva, a: Math.round(x * 100) / 100 })}
-      >
-        <Thumb x={hsva.a} y={0.5} color={hex} />
-      </DragSurface>
+      {allowAlpha && (
+        <DragSurface
+          className="h-3 w-full rounded-full"
+          style={{
+            background: `linear-gradient(to right,transparent,${opaque}),${CHECKERBOARD}`,
+          }}
+          position={{ x: hsva.a, y: 0.5 }}
+          onDrag={({ x }) => change({ ...hsva, a: Math.round(x * 100) / 100 })}
+        >
+          <Thumb x={hsva.a} y={0.5} color={hex} />
+        </DragSurface>
+      )}
       <Input
         aria-label="Hex color"
         value={draft ?? hex}
         spellCheck={false}
         className="font-mono text-xs"
         onChange={(event) => {
-          setDraft(event.target.value);
-          if (/^#([0-9a-f]{6}|[0-9a-f]{8})$/i.test(event.target.value))
-            applyHex(event.target.value);
+          const value = event.currentTarget.value;
+          // Hosts can save on dismissal before the input blurs.
+          if (!allowAlpha && /^#[0-9a-f]{3,4}$/i.test(value)) {
+            applyHex(value);
+            setDraft(value);
+          } else if (/^#([0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)) {
+            applyHex(value);
+          } else {
+            setDraft(value);
+          }
         }}
         onBlur={() => {
-          if (draft && /^#[0-9a-f]{3,4}$/i.test(draft)) applyHex(draft);
+          if (allowAlpha && draft && /^#[0-9a-f]{3,4}$/i.test(draft))
+            applyHex(draft);
           setDraft(null);
         }}
       />
-      <div className="flex min-h-5 flex-wrap gap-1.5">
-        {palette.map(({ color, label }) => (
-          <button
-            key={color}
-            type="button"
-            title={label}
-            aria-label={label}
-            className="size-5 rounded-full border border-foreground/20"
-            style={{ background: color }}
-            onClick={() => applyHex(color)}
-          />
-        ))}
-      </div>
+      {palette.length > 0 && (
+        <div className="flex min-h-5 flex-wrap gap-1.5">
+          {palette.map(({ color, label }) => (
+            <button
+              key={color}
+              type="button"
+              title={label}
+              aria-label={label}
+              className="size-5 rounded-full border border-foreground/20"
+              style={{ background: color }}
+              onClick={() => applyHex(color)}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -235,7 +253,7 @@ export function ColorSwatch({
       />
       <PopoverContent className="w-56" disableAnchorTracking>
         {initial && (
-          <ColorEditor
+          <ColorPicker
             initial={initial}
             palette={palette}
             onColorChange={onColorChange}

@@ -1,17 +1,17 @@
 import * as React from "react";
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 
-import { cn } from "../lib/utils";
-import { anchoredOverlayRecipes } from "./control-variants";
-import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back";
-import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area";
+import { cn } from "../lib/utils.js";
+import { anchoredOverlayRecipes } from "./control-variants.js";
+import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back.js";
+import { useSafeAreaCollisionPadding } from "../hooks/use-safe-area.js";
 import {
   MobileDrawerContext,
   MobileDrawerHandle,
   MobileDrawerInset,
   mobileDrawerRecipes,
   useMobileDrawer,
-} from "./mobile-drawer";
+} from "./mobile-drawer.js";
 
 function Popover({
   mobileDrawer,

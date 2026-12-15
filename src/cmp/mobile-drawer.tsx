@@ -1,7 +1,7 @@
 import * as React from "react";
 
-import { useIsMobile } from "../hooks/use-mobile";
-import { OverlayContext } from "../hooks/use-overlay-back";
+import { useIsMobile } from "../hooks/use-mobile.js";
+import { OverlayContext } from "../hooks/use-overlay-back.js";
 
 // Set by overlay roots so their content renders as a bottom sheet below the mobile breakpoint.
 export const MobileDrawerContext = React.createContext(false);

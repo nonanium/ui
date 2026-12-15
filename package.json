@@ -1,6 +1,6 @@
 {
     "name": "@nonanium/ui",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "license": "SEE LICENSE IN LICENSE",
     "type": "module",
     "main": "./dist/index.js",
@@ -73,6 +73,11 @@
             "types": "./dist/cmp/button.d.ts",
             "import": "./dist/cmp/button.js",
             "default": "./dist/cmp/button.js"
+        },
+        "./color-picker": {
+            "types": "./dist/theme/pickers/ColorPicker.d.ts",
+            "import": "./dist/theme/pickers/ColorPicker.js",
+            "default": "./dist/theme/pickers/ColorPicker.js"
         },
         "./skeleton": {
             "types": "./dist/cmp/skeleton.d.ts",
