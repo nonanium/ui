@@ -289,35 +289,49 @@ export function meshRuntime(
     return c;
   }
 
-  function buildTree(s: State) {
+  // One envelope bounds all local force sources, including stationary neighbours.
+  function activeBounds(s: State) {
+    if (!interactive || !s.communities || !s.active) return;
+    let left = Infinity,
+      right = -Infinity,
+      top = Infinity,
+      bottom = -Infinity;
+    for (let i = 0; i < s.n; i++) {
+      if (!s.active[i]) continue;
+      left = Math.min(left, s.x[i]);
+      right = Math.max(right, s.x[i]);
+      top = Math.min(top, s.y[i]);
+      bottom = Math.max(bottom, s.y[i]);
+    }
+    if (left !== Infinity) return { left, right, top, bottom };
+  }
+
+  function buildTree(s: State, bounds: ReturnType<typeof activeBounds>) {
     const { n, x, y } = s;
     if (chain.length < n) chain = new Int32Array(n);
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    // Retain stationary sources within charge range, not the entire library.
-    const local =
-      interactive && s.communities && s.active?.some(Boolean) ? s.active : null;
-    for (let i = 0; i < n; i++) {
-      if (local && !local[i]) continue;
-      if (x[i] < minX) minX = x[i];
-      if (y[i] < minY) minY = y[i];
-      if (x[i] > maxX) maxX = x[i];
-      if (y[i] > maxY) maxY = y[i];
-    }
-    if (local) {
+    if (bounds) {
       const margin = gap(s) + 4 * s.layout.nodeSpacing;
-      minX -= margin;
-      minY -= margin;
-      maxX += margin;
-      maxY += margin;
+      minX = bounds.left - margin;
+      minY = bounds.top - margin;
+      maxX = bounds.right + margin;
+      maxY = bounds.bottom + margin;
+    } else {
+      for (let i = 0; i < n; i++) {
+        if (x[i] < minX) minX = x[i];
+        if (y[i] < minY) minY = y[i];
+        if (x[i] > maxX) maxX = x[i];
+        if (y[i] > maxY) maxY = y[i];
+      }
     }
     qreserve(n * 2 + 8);
     qn = 0;
     const root = qnew(minX, minY, Math.max(maxX - minX, maxY - minY) + 1);
     for (let i = 0; i < n; i++) {
-      if (local && (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY))
+      if (bounds && (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY))
         continue;
       let q = root;
       for (let depth = 0; ; depth++) {
@@ -427,7 +441,7 @@ export function meshRuntime(
   // Spatial hash so collision only checks neighbouring cells.
   let head = new Int32Array(0);
   let nextInCell = new Int32Array(0);
-  function collide(s: State) {
+  function collide(s: State, bounds: ReturnType<typeof activeBounds>) {
     const { n, x, y, vx, vy, radius, active } = s;
     let maxR = 0;
     for (let i = 0; i < n; i++) if (radius[i] > maxR) maxR = radius[i];
@@ -442,6 +456,14 @@ export function meshRuntime(
     const key = (cx: number, cy: number) =>
       ((cx * 73856093) ^ (cy * 19349663)) & mask;
     for (let i = 0; i < n; i++) {
+      if (
+        bounds &&
+        (x[i] < bounds.left - cell ||
+          x[i] > bounds.right + cell ||
+          y[i] < bounds.top - cell ||
+          y[i] > bounds.bottom + cell)
+      )
+        continue;
       const h = key(Math.floor(x[i] / cell), Math.floor(y[i] / cell));
       nextInCell[i] = head[h];
       head[h] = i;
@@ -488,8 +510,33 @@ export function meshRuntime(
   // Project facing songs onto a shared, bendable boundary along the contact normal.
   function pressBorders(s: State) {
     const { x, y, vx, vy, radius, active, pinned, hold } = s;
-    const ordered = s.bodies.filter((b) => b.members.length);
-    for (const body of ordered) measureBody(s, body);
+    const ordered: Body[] = [];
+    const moving = new Set<Body>();
+    let left = Infinity,
+      right = -Infinity,
+      top = Infinity,
+      bottom = -Infinity;
+    for (const body of s.bodies) {
+      if (!body.members.length) continue;
+      measureBody(s, body);
+      if (active && !body.members.some((i) => active[i])) continue;
+      moving.add(body);
+      left = Math.min(left, body.x - body.rx - 8);
+      right = Math.max(right, body.x + body.rx + 8);
+      top = Math.min(top, body.y - body.ry - 8);
+      bottom = Math.max(bottom, body.y + body.ry + 8);
+    }
+    // Keep sweep order for contacts but skip sleeping pairs outside the moving bounds.
+    for (const body of s.bodies) {
+      if (
+        body.members.length &&
+        body.x + body.rx >= left &&
+        body.x - body.rx <= right &&
+        body.y + body.ry >= top &&
+        body.y - body.ry <= bottom
+      )
+        ordered.push(body);
+    }
     ordered.sort((a, b) => a.x - a.rx - (b.x - b.rx));
     const margin = outlinePadding + 4;
     const fixed = (i: number) => pinned[i] || hold[i] || (active && !active[i]);
@@ -499,12 +546,7 @@ export function meshRuntime(
         const b = ordered[j];
         if (b.x - a.x > a.rx + b.rx + 8) break;
         if (Math.abs(b.y - a.y) > a.ry + b.ry + 8) continue;
-        if (
-          active &&
-          !a.members.some((i) => active[i]) &&
-          !b.members.some((i) => active[i])
-        )
-          continue;
+        if (!moving.has(a) && !moving.has(b)) continue;
         const dx = b.x - a.x,
           dy = b.y - a.y;
         const distance = Math.hypot(dx, dy);
@@ -603,6 +645,22 @@ export function meshRuntime(
     return { x: grip.body.tx + nx * distance, y: grip.body.ty + ny * distance };
   }
 
+  // Cache the spring subset until a drag wakes or releases a neighbour.
+  let springMask: Uint8Array | undefined;
+  let springLinks: number[] | undefined;
+  let springs: number[] = [];
+  function activeSprings(s: State, active: Uint8Array) {
+    if (springMask !== active || springLinks !== s.localLinks) {
+      springMask = active;
+      springLinks = s.localLinks;
+      springs.length = 0;
+      for (const k of s.localLinks) {
+        if (active[s.ls[k]] || active[s.lt[k]]) springs.push(k);
+      }
+    }
+    return springs;
+  }
+
   function tick(s: State) {
     const {
       n,
@@ -622,7 +680,9 @@ export function meshRuntime(
     } = s;
     const alpha = s.alpha;
     const target = drag && limitGrip(s, drag);
-    for (const k of s.localLinks) {
+    const links =
+      active && interactive ? activeSprings(s, active) : s.localLinks;
+    for (const k of links) {
       const a = ls[k];
       const b = lt[k];
       if (active && !active[a] && !active[b]) continue;
@@ -637,14 +697,15 @@ export function meshRuntime(
       vx[a] += dx * f * (1 - bias);
       vy[a] += dy * f * (1 - bias);
     }
+    const bounds = activeBounds(s);
     if (layout.repulsion) {
-      buildTree(s);
+      buildTree(s, bounds);
       const strength = -layout.repulsion * alpha;
       for (let i = 0; i < n; i++)
         if ((!active || active[i]) && !pinned[i] && !hold[i])
           charge(s, i, strength);
     }
-    collide(s);
+    collide(s, bounds);
     for (const district of s.districts) {
       if (!district) continue;
       let x = 0,
@@ -1377,9 +1438,11 @@ export function meshRuntime(
       const dx = s.x[j] - x,
         dy = s.y[j] - y;
       const limit = reach + s.radius[j];
-      if (j === i || (!s.pinned[j] && dx * dx + dy * dy <= limit * limit))
+      if (j === i || (!s.pinned[j] && dx * dx + dy * dy <= limit * limit)) {
+        if (!active[j]) springMask = undefined;
         active[j] = 1;
-      else if (active[j]) {
+      } else if (active[j]) {
+        springMask = undefined;
         // Publish the last contact position before the song goes back to sleep.
         active[j] = 0;
         fullFrame = true;
@@ -1404,6 +1467,7 @@ export function meshRuntime(
         s.y[i] > bottom
       )
         continue;
+      springMask = undefined;
       const other = s.bodies[s.group[i]];
       if (other) for (const j of other.members) active[j] = 1;
       else active[i] = 1;
@@ -1484,6 +1548,9 @@ export function meshRuntime(
   }
 
   function settle() {
+    springMask = undefined;
+    springLinks = undefined;
+    springs = [];
     draggedNode = -1;
     interactive = false;
     state.active = null;

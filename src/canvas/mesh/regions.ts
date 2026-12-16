@@ -125,20 +125,40 @@ function ringArea(ring: Ring) {
   return area;
 }
 
+// A sleeping outline stays valid only while every overlapping hull is unchanged.
+const pressed = new WeakMap<Region, { neighbours: Region[]; result: Region }>();
+const expanded = new WeakMap<Region, Ring>();
+
 // The smaller footprint makes a rounded indentation in the larger one.
 function pressOutlines(regions: Region[]) {
-  const ordered = regions.slice().sort((a, b) => a.shape.left - b.shape.left);
-  const cuts = new Map<Region, Ring[][]>();
-  const expanded = new Map<Region, Ring>();
+  // Sweep along the long axis so tall stacks don't compare every pair in a column.
+  let left = Infinity,
+    top = Infinity,
+    right = -Infinity,
+    bottom = -Infinity;
+  for (const { shape } of regions) {
+    left = Math.min(left, shape.left);
+    top = Math.min(top, shape.top);
+    right = Math.max(right, shape.right);
+    bottom = Math.max(bottom, shape.bottom);
+  }
+  const vertical = bottom - top > right - left;
+  const start = (r: Region) => (vertical ? r.shape.top : r.shape.left);
+  const ordered = regions.slice().sort((a, b) => start(a) - start(b));
+  const cuts = new Map<Region, Region[]>();
   const clearance = 8;
   for (let i = 0; i < ordered.length; i++) {
     const a = ordered[i];
     for (let k = i + 1; k < ordered.length; k++) {
       const b = ordered[k];
-      if (b.shape.left > a.shape.right + clearance) break;
+      if (start(b) > (vertical ? a.shape.bottom : a.shape.right) + clearance)
+        break;
       if (
-        a.shape.bottom + clearance < b.shape.top ||
-        b.shape.bottom + clearance < a.shape.top
+        vertical
+          ? a.shape.right + clearance < b.shape.left ||
+            b.shape.right + clearance < a.shape.left
+          : a.shape.bottom + clearance < b.shape.top ||
+            b.shape.bottom + clearance < a.shape.top
       )
         continue;
       const [inner, outer] =
@@ -147,28 +167,48 @@ function pressOutlines(regions: Region[]) {
           : [b, a];
       let masks = cuts.get(outer);
       if (!masks) cuts.set(outer, (masks = []));
+      masks.push(inner);
+    }
+  }
+  return regions.map((region) => {
+    const neighbours = cuts.get(region);
+    if (!neighbours) {
+      pressed.delete(region);
+      return region;
+    }
+    // Keep the original left-to-right clipping order, including ties.
+    if (vertical && neighbours.length > 1)
+      neighbours.sort(
+        (a, b) => a.shape.left - b.shape.left || a.groups[0] - b.groups[0],
+      );
+    const cached = pressed.get(region);
+    if (
+      cached &&
+      cached.neighbours.length === neighbours.length &&
+      neighbours.every((inner, i) => cached.neighbours[i] === inner)
+    )
+      return cached.result;
+    const masks = neighbours.map((inner) => {
       let mask = expanded.get(inner);
       if (!mask) {
         mask = outline(inner.shape, COMMUNITY_PADDING + clearance);
         expanded.set(inner, mask);
       }
-      masks.push([mask]);
-    }
-  }
-  return regions.map((region) => {
-    const masks = cuts.get(region);
-    if (!masks) return region;
+      return [mask];
+    });
     const { shape } = region;
     const ring = outline(shape, COMMUNITY_PADDING);
     const contours = clipping.difference([ring], ...masks);
     // Bounding boxes can be close without the rounded outlines touching.
-    if (
+    const unchanged =
       contours.length === 1 &&
       contours[0].length === 1 &&
-      Math.abs(ringArea(ring) - ringArea(contours[0][0])) <= 1e-8
-    )
-      return region;
-    return { ...region, shape: pressedShape(shape, contours) };
+      Math.abs(ringArea(ring) - ringArea(contours[0][0])) <= 1e-8;
+    const result = unchanged
+      ? region
+      : { ...region, shape: pressedShape(shape, contours) };
+    pressed.set(region, { neighbours, result });
+    return result;
   });
 }
 

@@ -143,9 +143,10 @@ const INTERACTIVE =
   "input, textarea, select, button, label, a[href], [contenteditable]:not([contenteditable='false']), [data-canvas-nodrag], [data-canvas-overlay]";
 
 const storageKey = (key: string) => `nonanium-mesh:v2:${key}`;
+let motionQuery: MediaQueryList | undefined;
 const reducedMotion = () =>
   typeof matchMedia === "function" &&
-  matchMedia("(prefers-reduced-motion: reduce)").matches;
+  (motionQuery ??= matchMedia("(prefers-reduced-motion: reduce)")).matches;
 
 export function readSavedMesh(key: string): MeshSnapshot | null {
   try {
@@ -257,6 +258,8 @@ export class MeshView {
   private forced = new Set<number>();
   private highlighted = new Uint8Array(0);
   private labelWidth = new Map<string, number>();
+  // Category colours by key, cleared with the topology.
+  private categoryColors = new Map<string, string>();
 
   private hovered = -1;
   private lastTap: { index: number; time: number } | null = null;
@@ -282,12 +285,22 @@ export class MeshView {
   private drawnCount = 0;
   private drawnEdges: number[] = [];
   private picked = new Uint8Array(0);
+  // Selected nodes for the current frame.
+  private chosen = new Uint8Array(0);
   private lit = new Uint8Array(0);
   private secondHop = new Uint8Array(0);
   private charted = new Uint8Array(0);
   private edgeBatches: number[][] = [];
   private edgeOrder: number[] = [];
-  private dots = new Map<string, number[]>();
+  private dots = new Map<
+    string,
+    { color: string; dim: boolean; list: number[] }
+  >();
+  private regionLinks: {
+    links: CommunityRegions["links"];
+    frames: { region: Region; dx: number; dy: number }[];
+    segments: number[];
+  } | null = null;
   private rings: number[] = [];
   private frame = 0;
   private lastViewport = 0;
@@ -620,6 +633,7 @@ export class MeshView {
       (k) => edges[k].data?.shown !== false,
     );
     this.communities.invalidate(true);
+    this.categoryColors.clear();
     this.members = this.groupNames.map(() => []);
     this.group.forEach((g, i) => this.members[g]?.push(i));
     this.rebuildNeighborhoods();
@@ -929,6 +943,7 @@ export class MeshView {
     });
     if (labels || (this.options.match && !this.options.matches))
       this.engine.setRadius(this.derive());
+    if (categories) this.categoryColors.clear();
     if (this.options.communities && (labels || categories)) this.nameGroups();
     if (pins)
       this.engine.setPins(
@@ -1136,8 +1151,9 @@ export class MeshView {
             (dx * dx + dy * dy || 1),
         ),
       );
-      if (Math.hypot(ax + dx * t - point.x, ay + dy * t - point.y) < 6)
-        return k;
+      const ex = ax + dx * t - point.x;
+      const ey = ay + dy * t - point.y;
+      if (ex * ex + ey * ey < 36) return k;
     }
     return -1;
   }
@@ -1391,7 +1407,7 @@ export class MeshView {
         : region && this.overview
           ? "pointer"
           : "";
-    this.root.style.cursor = cursor;
+    if (this.root.style.cursor !== cursor) this.root.style.cursor = cursor;
     if (index === this.hovered && group === this.hoveredRegion) return;
     this.hovered = index;
     this.hoveredRegion = group;
@@ -1439,7 +1455,14 @@ export class MeshView {
         : colorBy === "category"
           ? (node.data.category ?? node.data.group)
           : undefined;
-    return key ? meshCategoryColor(key) : "var(--muted-foreground)";
+    return key ? this.categoryColor(key) : "var(--muted-foreground)";
+  }
+
+  private categoryColor(key: string) {
+    let color = this.categoryColors.get(key);
+    if (color === undefined)
+      this.categoryColors.set(key, (color = meshCategoryColor(key)));
+    return color;
   }
 
   private draw() {
@@ -1521,23 +1544,25 @@ export class MeshView {
     if (bundled) this.drawNeighborhoodLinks(zoom, left, top, right, bottom);
     if (this.picked.length !== n) {
       this.picked = new Uint8Array(n);
+      this.chosen = new Uint8Array(n);
       this.lit = new Uint8Array(n);
       this.secondHop = new Uint8Array(n);
       this.charted = new Uint8Array(n);
     }
     const picked = this.picked.fill(0);
-    for (let i = 0; i < n; i++)
-      if (
-        selection.nodes.has(nodes[i].id) ||
-        this.matched?.[i] ||
-        this.highlighted[i]
-      )
-        picked[i] = 1;
-    this.edges.forEach((edge, k) => {
-      if (!selection.edges.has(edge.id)) return;
-      if (this.es[k] >= 0) picked[this.es[k]] = 1;
-      if (this.et[k] >= 0) picked[this.et[k]] = 1;
-    });
+    const chosen = this.chosen.fill(0);
+    const anyNode = selection.nodes.size > 0;
+    const anyEdge = selection.edges.size > 0;
+    for (let i = 0; i < n; i++) {
+      if (anyNode && selection.nodes.has(nodes[i].id)) chosen[i] = 1;
+      if (chosen[i] || this.matched?.[i] || this.highlighted[i]) picked[i] = 1;
+    }
+    if (anyEdge)
+      this.edges.forEach((edge, k) => {
+        if (!selection.edges.has(edge.id)) return;
+        if (this.es[k] >= 0) picked[this.es[k]] = 1;
+        if (this.et[k] >= 0) picked[this.et[k]] = 1;
+      });
     const hovered =
       this.hovered >= 0 && !this.hidden[this.hovered] ? this.hovered : -1;
     let lit: Uint8Array | null = null;
@@ -1595,9 +1620,8 @@ export class MeshView {
       )
         continue;
       const data = edges[k].data;
-      const selected = selection.edges.has(edges[k].id);
-      const incident =
-        selection.nodes.has(nodes[a].id) || selection.nodes.has(nodes[b].id);
+      const selected = anyEdge && selection.edges.has(edges[k].id);
+      const incident = chosen[a] === 1 || chosen[b] === 1;
       const revealed = selected || incident || a === hovered || b === hovered;
       const internal = this.group[a] >= 0 && this.group[a] === this.group[b];
       if (
@@ -1679,25 +1703,25 @@ export class MeshView {
     // Dots, batched by colour and dimming.
     const { dots, rings } = this;
     rings.length = 0;
-    for (const batch of dots.values()) batch.length = 0;
+    for (const batch of dots.values()) batch.list.length = 0;
     for (let k = 0; k < this.drawnCount; k++) {
       const i = this.drawn[k];
       const dim = lit !== null && !lit[i];
-      const key = `${this.nodeColor(i, !!picked[i])}|${dim ? 1 : 0}`;
+      const color = this.nodeColor(i, !!picked[i]);
+      const key = dim ? `${color}|1` : color;
       let batch = dots.get(key);
-      if (!batch) dots.set(key, (batch = []));
-      batch.push(i);
+      if (!batch) dots.set(key, (batch = { color, dim, list: [] }));
+      batch.list.push(i);
       if (nodes[i].data.pinned) rings.push(i);
     }
     const minRadius = 1 / zoom;
-    for (const [key, list] of dots) {
+    for (const [key, { color, dim, list }] of dots) {
       if (!list.length) {
         dots.delete(key);
         continue;
       }
-      const [color, dim] = key.split("|");
       ctx.fillStyle = colors.get(color);
-      ctx.globalAlpha = dim === "1" ? 0.3 : 1;
+      ctx.globalAlpha = dim ? 0.3 : 1;
       ctx.beginPath();
       for (const i of list)
         dot(ctx, x[i], y[i], Math.max(this.radius[i], minRadius), zoom);
@@ -1757,7 +1781,6 @@ export class MeshView {
 
   // Nodes that get glow, radar and artwork: hovered and selected first, then matches and hubs.
   private decorated(lit: Uint8Array | null, hovered: number) {
-    const selection = this.store.getState().selection.nodes;
     const busy =
       this.drag?.moved || performance.now() - this.lastViewport < 200;
     const ranked: { i: number; rank: number }[] = [];
@@ -1766,7 +1789,7 @@ export class MeshView {
       const rank =
         i === hovered
           ? 4
-          : selection.has(this.nodes[i].id)
+          : this.chosen[i]
             ? 3
             : this.matched?.[i] || lit?.[i]
               ? 2
@@ -1866,7 +1889,6 @@ export class MeshView {
     const { ctx, options, nodes, colors } = this;
     if (options.labels === "never") return;
     const { x, y } = this.engine;
-    const selection = this.store.getState().selection.nodes;
     const busy =
       this.drag?.moved || performance.now() - this.lastViewport < 200;
     const budget = Math.round(
@@ -1879,7 +1901,7 @@ export class MeshView {
       const rank =
         i === hovered
           ? 4
-          : selection.has(nodes[i].id) || this.highlighted[i]
+          : this.chosen[i] || this.highlighted[i]
             ? 3
             : this.forced.has(i) || lit?.[i]
               ? 2
@@ -1986,7 +2008,7 @@ export class MeshView {
       const color = this.colors.get(
         this.options.colorBy === "uniform" || region.groups.length > 1
           ? "var(--muted-foreground)"
-          : meshCategoryColor(
+          : this.categoryColor(
               this.options.colorBy === "community"
                 ? this.groupNames[g]
                 : this.groupLabels[g],
@@ -2088,24 +2110,54 @@ export class MeshView {
 
   private drawRegionLinks(zoom: number, detail: boolean) {
     const { ctx } = this;
+    const segments = this.regionLinkSegments();
+    ctx.globalAlpha = detail ? 0.27 : 0.58;
+    ctx.strokeStyle = this.colors.get(backboneColor);
+    for (let p = 0; p < segments.length; p += 5) {
+      ctx.lineWidth =
+        Math.min(1 + Math.log2(1 + segments[p + 4]) * 0.65, detail ? 3 : 6) /
+        zoom;
+      ctx.beginPath();
+      ctx.moveTo(segments[p], segments[p + 1]);
+      ctx.lineTo(segments[p + 2], segments[p + 3]);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Link segments between displayed regions, reused while regions and offsets are unchanged.
+  private regionLinkSegments() {
+    const { displayed, links } = this.communities;
+    const cache = this.regionLinks;
+    if (
+      cache &&
+      cache.links === links &&
+      cache.frames.length === displayed.length &&
+      displayed.every(
+        ({ region, dx, dy }, i) =>
+          cache.frames[i].region === region &&
+          cache.frames[i].dx === dx &&
+          cache.frames[i].dy === dy,
+      )
+    )
+      return cache.segments;
     const indices = new Map<number, number>();
-    this.communities.displayed.forEach(({ region }, i) =>
+    displayed.forEach(({ region }, i) =>
       region.groups.forEach((g) => indices.set(g, i)),
     );
-    const stride = this.communities.displayed.length;
-    const links = new Map<number, number>();
-    for (const { a, b, count } of this.communities.links ?? []) {
+    const stride = displayed.length;
+    const merged = new Map<number, number>();
+    for (const { a, b, count } of links ?? []) {
       const i = indices.get(a),
         j = indices.get(b);
       if (i === undefined || j === undefined || i === j) continue;
       const key = Math.min(i, j) * stride + Math.max(i, j);
-      links.set(key, (links.get(key) ?? 0) + count);
+      merged.set(key, (merged.get(key) ?? 0) + count);
     }
-    ctx.globalAlpha = detail ? 0.27 : 0.58;
-    ctx.strokeStyle = this.colors.get(backboneColor);
-    for (const [key, count] of links) {
-      const a = this.communities.displayed[Math.floor(key / stride)],
-        b = this.communities.displayed[key % stride];
+    const segments: number[] = [];
+    for (const [key, count] of merged) {
+      const a = displayed[Math.floor(key / stride)],
+        b = displayed[key % stride];
       const x = a.region.shape.x + a.dx,
         y = a.region.shape.y + a.dy;
       const dx = b.region.shape.x + b.dx - x,
@@ -2115,14 +2167,16 @@ export class MeshView {
       if (start === undefined || reverse === undefined) continue;
       const end = 1 - reverse;
       if (start >= end) continue;
-      ctx.lineWidth =
-        Math.min(1 + Math.log2(1 + count) * 0.65, detail ? 3 : 6) / zoom;
-      ctx.beginPath();
-      ctx.moveTo(x + dx * start, y + dy * start);
-      ctx.lineTo(x + dx * end, y + dy * end);
-      ctx.stroke();
+      segments.push(
+        x + dx * start,
+        y + dy * start,
+        x + dx * end,
+        y + dy * end,
+        count,
+      );
     }
-    ctx.globalAlpha = 1;
+    this.regionLinks = { links, frames: displayed, segments };
+    return segments;
   }
 
   private drawOverview(
