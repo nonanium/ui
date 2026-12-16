@@ -1,3 +1,4 @@
+import { COMMUNITY_PADDING } from "./regions.js";
 import {
   meshRuntime,
   type MeshRuntimeMessage,
@@ -11,6 +12,8 @@ export type MeshGraphInput = {
   y: Float64Array;
   radius: Float64Array;
   group: Int32Array;
+  neighborhood: Int32Array;
+  priority: Uint8Array;
   groupNames: string[];
   pinned: Uint8Array;
   ls: Int32Array;
@@ -20,6 +23,8 @@ export type MeshGraphInput = {
   lback: Uint8Array;
   layout: MeshLayout;
   communities: boolean;
+  overview: boolean;
+  preservePositions?: boolean;
   reheat?: number;
   keepAlpha?: boolean;
   rearrange?: boolean;
@@ -33,6 +38,10 @@ export class MeshEngine {
   x: Float64Array = new Float64Array(0);
   y: Float64Array = new Float64Array(0);
   radius: Float64Array = new Float64Array(0);
+  groupX: Float64Array = new Float64Array(0);
+  groupY: Float64Array = new Float64Array(0);
+  geometry = 0;
+  private runtimeGeometry = -1;
   // False while freshly rearranged positions are pending.
   ready = false;
   // False while the layout is still moving.
@@ -58,7 +67,7 @@ export class MeshEngine {
   constructor() {
     let url: string | undefined;
     try {
-      const source = `(${meshRuntime.toString()})(self, 12)`;
+      const source = `(${meshRuntime.toString()})(self, 12, ${COMMUNITY_PADDING})`;
       url = URL.createObjectURL(
         new Blob([source], { type: "text/javascript" }),
       );
@@ -120,7 +129,8 @@ export class MeshEngine {
           queueMicrotask(() => this.receive(message));
       },
     };
-    meshRuntime(scope, 6);
+    meshRuntime(scope, 6, COMMUNITY_PADDING);
+    this.runtimeGeometry = -1;
     this.scope = scope;
     if (!this.graph) return;
     this.send({ type: "pause", paused: this.paused || this.suspended });
@@ -131,6 +141,9 @@ export class MeshEngine {
       x: this.x.slice(),
       y: this.y.slice(),
       rearrange: !this.ready,
+      preservePositions: this.ready,
+      groupX: this.groupX,
+      groupY: this.groupY,
     });
     for (const [index, released] of this.held) {
       this.send({
@@ -154,6 +167,12 @@ export class MeshEngine {
       return;
     this.x = data.x;
     this.y = data.y;
+    this.groupX = data.groupX;
+    this.groupY = data.groupY;
+    if (data.geometry !== this.runtimeGeometry) {
+      this.runtimeGeometry = data.geometry;
+      this.geometry++;
+    }
     this.ready = true;
     this.settled = data.settled;
     if (data.settled)
@@ -165,7 +184,8 @@ export class MeshEngine {
   private send(message: Record<string, unknown>) {
     if (this.disposed) return;
     if (message.type === "graph") this.failed = false;
-    if (!this.failed && message.type !== "pause") this.settled = false;
+    if (!this.failed && message.type !== "pause" && message.type !== "overview")
+      this.settled = false;
     const data = { ...message, revision: this.revision };
     if (this.scope) return this.scope.onmessage?.({ data });
     try {
@@ -191,6 +211,10 @@ export class MeshEngine {
     this.y = graph.y.slice();
     this.radius = graph.radius;
     this.graph = graph;
+    this.groupX = new Float64Array(graph.groupNames.length);
+    this.groupY = new Float64Array(graph.groupNames.length);
+    this.runtimeGeometry = -1;
+    this.geometry++;
     this.held.clear();
     this.revision++;
     this.ready = !graph.rearrange;
@@ -202,19 +226,21 @@ export class MeshEngine {
     });
   }
 
-  setLayout(
-    layout: MeshLayout,
-    communities: boolean,
-    reheat: number,
-    replace = false,
-  ) {
-    if (this.graph) Object.assign(this.graph, { layout, communities, reheat });
-    this.send({ type: "layout", layout, communities, reheat, replace });
+  setLayout(layout: MeshLayout, reheat: number) {
+    if (this.graph) Object.assign(this.graph, { layout, reheat });
+    this.send({ type: "layout", layout, reheat });
+  }
+
+  setOverview(overview: boolean) {
+    if (!this.graph || this.graph.overview === overview) return;
+    this.graph.overview = overview;
+    this.send({ type: "overview", overview });
   }
 
   setRadius(radius: Float64Array) {
     if (this.radius === radius) return;
     this.radius = radius;
+    this.geometry++;
     if (this.graph) this.graph.radius = radius;
     this.send({ type: "radius", radius });
   }
@@ -227,6 +253,7 @@ export class MeshEngine {
   setPositions(x: Float64Array, y: Float64Array, local: number[] | null) {
     this.x = x.slice();
     this.y = y.slice();
+    this.geometry++;
     this.revision++;
     if (this.graph)
       Object.assign(this.graph, { local: local ?? undefined, reheat: 0.3 });
@@ -234,16 +261,27 @@ export class MeshEngine {
   }
 
   drag(index: number, x: number, y: number, start = false) {
-    this.x[index] = x;
-    this.y[index] = y;
+    if (!this.graph?.communities || this.graph.group[index] < 0) {
+      this.x[index] = x;
+      this.y[index] = y;
+      this.geometry++;
+    }
     this.held.set(index, false);
     this.revision++;
     this.send({ type: "drag", index, x, y, start });
   }
 
+  dragGroup(group: number, x: number, y: number, still: boolean) {
+    this.revision++;
+    this.send({ type: "drag-group", group, x, y, still });
+  }
+
+  releaseGroup() {
+    this.send({ type: "release-group" });
+  }
+
   release(index: number) {
     this.held.set(index, true);
-    this.revision++;
     this.send({ type: "release", index });
   }
 

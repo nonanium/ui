@@ -274,6 +274,7 @@ export function MeshGraph({
     labels,
     labelDensity,
     hoverHighlight,
+    backgroundDrag: props.backgroundDrag ?? true,
     focus,
     depth,
     persistKey,

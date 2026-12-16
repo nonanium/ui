@@ -241,12 +241,16 @@ function MeshShowcase() {
       <h2 className="text-xl font-semibold">Mesh</h2>
       <p className="text-sm text-muted-foreground">
         A partial backbone mesh: reciprocal nearest neighbours inside each
-        topic, joined by a spanning-forest backbone. Drag nodes to pull their
-        neighbours, hover to light up links, and double-click a node to explore
-        its local graph. Similar nodes are grouped into detected communities
+        topic, joined by a spanning-forest backbone. Drag a node to move it on
+        its own, hover to light up links, and double-click a node to explore its
+        local graph. Similar nodes are grouped into detected communities
         (resolution and colour live in the settings panel). Zoom in to see
-        artwork, glows and radar charts; large maps collapse into community
-        bubbles when zoomed out.
+        artwork, glows and radar charts. Drag the open area inside a community
+        outline to move it; nearby corners can yield on contact. The strongest
+        links stay visible; hover or select a node to reveal its other
+        connections. At intermediate zoom, thicker lines bundle links between
+        neighborhoods. Zoom farther out to see whole communities, or click a
+        community in the overview to zoom in.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <NativeSelect

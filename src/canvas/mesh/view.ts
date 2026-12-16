@@ -3,6 +3,13 @@ import type { CanvasEdge, CanvasNode, Point, Viewport } from "../types.js";
 import { drawGlow, drawRadar, MeshArtwork } from "./art.js";
 import { detectMeshCommunities } from "./communities.js";
 import type { MeshEngine } from "./engine.js";
+import { meshNeighborhoods, meshNeighborhoodLinks } from "./neighborhoods.js";
+import {
+  COMMUNITY_PADDING,
+  CommunityRegions,
+  regionExit,
+  type Region,
+} from "./regions.js";
 import {
   meshHash,
   meshRadius,
@@ -79,6 +86,7 @@ export type MeshViewOptions = {
   labels: "auto" | "always" | "never";
   labelDensity: number;
   hoverHighlight: boolean;
+  backgroundDrag: boolean;
   focus: string | null;
   depth: number;
   persistKey?: string;
@@ -111,10 +119,14 @@ const backboneColor = `color-mix(in srgb, var(--chart-5) 65%, ${edgeColor})`;
 const mutedNode =
   "color-mix(in srgb, var(--muted-foreground) 50%, var(--background))";
 
-// Gamma's level-of-detail numbers: overview below 1/1.5 zoom, back above 1/1.35.
+// Different enter/exit thresholds keep the representations stable during small zoom changes.
 const OVERVIEW_ENTER = 1 / 1.5;
 const OVERVIEW_EXIT = 1 / 1.35;
 const OVERVIEW_MIN_NODES = 300;
+const GROUPS_ENTER = 0.24;
+const NEIGHBORHOOD_DETAIL = 1.35;
+const GROUPS_EXIT = 0.32;
+const GROUP_DRILL_ZOOM = 0.45;
 const LABEL_BUDGET = 160;
 const LABEL_BUDGET_BUSY = 24;
 const LABEL_CELL = 64;
@@ -211,13 +223,10 @@ function dot(
 
 type Drag = {
   pointer: number;
-  index: number;
-  start: { x: number; y: number };
-  offset: { x: number; y: number };
+  start: Point;
+  offset: Point;
   moved: boolean;
-};
-
-type Bubble = { x: number; y: number; r: number; group: number };
+} & ({ index: number } | { region: Region });
 
 // Imperative renderer: positions stay out of React and draw straight to a 2D canvas.
 export class MeshView {
@@ -252,7 +261,22 @@ export class MeshView {
   private lastTap: { index: number; time: number } | null = null;
   private drag: Drag | null = null;
   private overview = false;
-  private bubbles: Bubble[] = [];
+  private far = false;
+  private hoveredRegion = -1;
+  private members: number[][] = [];
+  private communities = new CommunityRegions();
+  private neighborhoods: ReturnType<typeof meshNeighborhoods> | null = null;
+  private neighborhoodLinks: ReturnType<typeof meshNeighborhoodLinks> | null =
+    null;
+  private bundleGeometry = -1;
+  private neighborhoodCenters: {
+    x: number;
+    y: number;
+    group: number;
+    dx: number;
+    dy: number;
+    count: number;
+  }[] = [];
   private drawn = new Int32Array(0);
   private drawnCount = 0;
   private drawnEdges: number[] = [];
@@ -413,13 +437,9 @@ export class MeshView {
     } else {
       if (regroup) this.build(this.nodes, this.edges);
       if (!this.pending && old.layout !== options.layout)
-        this.engine.setLayout(
-          options.layout,
-          options.communities,
-          0.4,
-          old.layout.communityGap !== options.layout.communityGap ||
-            old.layout.nodeSpacing !== options.layout.nodeSpacing,
-        );
+        this.engine.setLayout(options.layout, 0.4);
+      if (old.decorations.radar !== options.decorations.radar)
+        this.communities.invalidate();
       if (
         !regroup &&
         (old.search !== options.search ||
@@ -547,8 +567,7 @@ export class MeshView {
 
   private build(nodes: readonly MeshNode[], edges: readonly MeshEdge[]) {
     const index = new Map(nodes.map((n, i) => [n.id, i]));
-    this.es = Int32Array.from(edges, (e) => index.get(e.source) ?? -1);
-    this.et = Int32Array.from(edges, (e) => index.get(e.target) ?? -1);
+    this.indexEdges(index, edges);
     if (this.options.communities) {
       // Groups similar nodes by the links between them, as Gamma's community detection does.
       const links = edges.flatMap((e, k) =>
@@ -591,8 +610,30 @@ export class MeshView {
     [this.shownStart, this.shown] = this.adjacency(
       (k) => edges[k].data?.shown !== false,
     );
+    this.communities.invalidate(true);
+    this.members = this.groupNames.map(() => []);
+    this.group.forEach((g, i) => this.members[g]?.push(i));
+    this.rebuildNeighborhoods();
     this.derive();
     this.nameGroups();
+  }
+
+  private indexEdges(
+    index: ReadonlyMap<string, number>,
+    edges: readonly MeshEdge[],
+  ) {
+    this.es = Int32Array.from(edges, (e) => index.get(e.source) ?? -1);
+    this.et = Int32Array.from(edges, (e) => index.get(e.target) ?? -1);
+  }
+
+  private rebuildNeighborhoods() {
+    const { edges } = this;
+    this.neighborhoods =
+      this.options.communities && this.members.length
+        ? meshNeighborhoods(this.group, this.members, this.es, this.et, edges)
+        : null;
+    this.neighborhoodLinks = null;
+    this.bundleGeometry = -1;
   }
 
   // Compressed adjacency over the edges that pass `keep`.
@@ -748,6 +789,11 @@ export class MeshView {
       y,
       radius: this.radius,
       group: this.group,
+      neighborhood:
+        this.neighborhoods?.neighborhood ?? new Int32Array(n).fill(-1),
+      priority: this.neighborhoods
+        ? Uint8Array.from(links, (k) => this.neighborhoods!.priority[k])
+        : new Uint8Array(0),
       groupNames: this.groupNames,
       pinned,
       ls: Int32Array.from(links, (k) => this.es[k]),
@@ -759,6 +805,10 @@ export class MeshView {
       ),
       layout: options.layout,
       communities: options.communities,
+      overview:
+        options.communities &&
+        this.overviewAt(this.store.getState().viewport.zoom),
+      preservePositions: !!saved && restore && !missing.length,
       rearrange: scatter,
       keepAlpha: !fresh && !restore,
       reheat: scatter
@@ -783,6 +833,29 @@ export class MeshView {
     }
   }
 
+  private sameLayoutEdges(
+    before: readonly MeshEdge[],
+    after: readonly MeshEdge[],
+  ) {
+    const analytical = before.filter((edge) => !edge.data?.learned);
+    let i = 0;
+    for (const edge of after) {
+      if (edge.data?.learned) continue;
+      const previous = analytical[i++];
+      if (
+        !previous ||
+        previous.source !== edge.source ||
+        previous.target !== edge.target ||
+        meshRanking(previous.data) !== meshRanking(edge.data) ||
+        meshSimilarity(previous.data) !== meshSimilarity(edge.data) ||
+        (previous.data?.kind === "backbone") !==
+          (edge.data?.kind === "backbone")
+      )
+        return false;
+    }
+    return i === analytical.length;
+  }
+
   private documentChanged(
     nodes: readonly MeshNode[],
     edges: readonly MeshEdge[],
@@ -790,15 +863,16 @@ export class MeshView {
     const before = this.nodes;
     this.nodes = nodes;
     if (this.syncing) return;
-    const topology =
-      edges !== this.edges ||
+    const nodesChanged =
       nodes.length !== before.length ||
       nodes.some(
         (n, i) =>
           n.id !== before[i].id || n.data.group !== before[i].data.group,
       );
+    const oldEdges = this.edges;
     this.edges = edges;
-    if (topology) {
+    const edgesChanged = edges !== oldEdges;
+    if (nodesChanged || edgesChanged) {
       this.endDrag();
       this.hover(-1);
       this.lastTap = null;
@@ -811,7 +885,20 @@ export class MeshView {
         // Placement waits for the snapshot; derived state still follows the document.
         return this.build(nodes, edges);
       }
-      return this.place(snapshot ?? null, before);
+      if (
+        nodesChanged ||
+        !this.engine.ready ||
+        !this.sameLayoutEdges(oldEdges, edges)
+      )
+        return this.place(snapshot ?? null, before);
+      this.indexEdges(this.engine.index, edges);
+      [this.adjStart, this.adj] = this.adjacency(() => true);
+      [this.shownStart, this.shown] = this.adjacency(
+        (k) => edges[k].data?.shown !== false,
+      );
+      this.rebuildNeighborhoods();
+      this.communities.invalidate(true);
+      this.engine.setRadius(this.derive());
     }
     if (this.pending) return;
     let pins = false;
@@ -829,6 +916,7 @@ export class MeshView {
         moved.push(i);
       if (node.data.label !== old.data.label) labels = true;
       if (node.data.category !== old.data.category) categories = true;
+      if (node.data.scores !== old.data.scores) this.communities.invalidate();
     });
     if (labels || (this.options.match && !this.options.matches))
       this.engine.setRadius(this.derive());
@@ -892,6 +980,14 @@ export class MeshView {
     }
     if (this.matched && options.searchMode === "hide")
       for (let i = 0; i < n; i++) if (!this.matched[i]) hidden[i] = 1;
+    if (
+      hidden.length !== this.hidden.length ||
+      hidden.some((value, i) => value !== this.hidden[i])
+    ) {
+      this.communities.invalidate(true);
+      this.neighborhoodLinks = null;
+      this.bundleGeometry = -1;
+    }
     this.hidden = hidden;
 
     // Degree counts visible, laid-out edges only.
@@ -1054,21 +1150,53 @@ export class MeshView {
     )
       return;
     const point = this.local(event);
-    if (this.overview) {
-      const world = this.store.screenToWorld(point);
-      const bubble = this.bubbles.find(
-        (b) => Math.hypot(b.x - world.x, b.y - world.y) <= b.r,
-      );
-      if (bubble) {
+    const index = this.overview ? -1 : this.indexAt(point);
+    const edge = index < 0 && !this.overview ? this.edgeAt(point) : -1;
+    if (
+      index < 0 &&
+      edge < 0 &&
+      (this.overview || this.options.backgroundDrag) &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      const hit = this.regionAt(point);
+      if (
+        hit &&
+        this.options.communities &&
+        (this.overview || this.canDragRegion(hit.region))
+      ) {
         event.preventDefault();
-        this.store.centerOn(bubble, { zoom: 1.25, animate: true });
+        this.root.focus({ preventScroll: true });
+        const { region } = hit;
+        const world = this.store.screenToWorld(point);
+        this.drag = {
+          pointer: event.pointerId,
+          region,
+          start: point,
+          offset: {
+            x: world.x - (this.engine.groupX[region.groups[0]] ?? 0),
+            y: world.y - (this.engine.groupY[region.groups[0]] ?? 0),
+          },
+          moved: false,
+        };
+        this.root.setPointerCapture(event.pointerId);
+        if (this.canDragRegion(region)) this.root.style.cursor = "grabbing";
+        return;
       }
-      return;
+      if (hit && this.overview) {
+        event.preventDefault();
+        this.store.centerOn(
+          { x: hit.region.shape.x + hit.dx, y: hit.region.shape.y + hit.dy },
+          { zoom: 1.25, animate: true },
+        );
+        return;
+      }
     }
-    const index = this.indexAt(point);
+    if (this.overview) return;
     const additive = event.shiftKey || event.metaKey || event.ctrlKey;
     if (index < 0) {
-      const edge = this.edgeAt(point);
       if (edge < 0) return;
       event.preventDefault();
       this.root.focus({ preventScroll: true });
@@ -1116,9 +1244,19 @@ export class MeshView {
   private pointerMove(event: PointerEvent) {
     const drag = this.drag;
     if (!drag) {
-      if (event.buttons || this.overview || this.ignore(event))
-        return this.hover(-1);
-      return this.hover(this.indexAt(this.local(event)));
+      if (event.buttons || this.ignore(event)) return this.hover(-1);
+      const point = this.local(event);
+      const index = this.overview ? -1 : this.indexAt(point);
+      const hit =
+        index < 0 && (this.overview || this.options.communities)
+          ? this.regionAt(point)
+          : undefined;
+      return this.hover(
+        index,
+        hit && (this.overview || this.edgeAt(point) < 0)
+          ? hit.region
+          : undefined,
+      );
     }
     if (event.pointerId !== drag.pointer) return;
     event.preventDefault();
@@ -1130,12 +1268,30 @@ export class MeshView {
     )
       return;
     const world = this.store.screenToWorld(point);
+    if ("region" in drag) {
+      if (!this.canDragRegion(drag.region)) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        this.flush();
+        this.store.commit();
+      }
+      this.engine.dragGroup(
+        drag.region.groups[0],
+        world.x - drag.offset.x,
+        world.y - drag.offset.y,
+        reducedMotion(),
+      );
+      return;
+    }
     const start = !drag.moved;
     if (start) {
       drag.moved = true;
       this.lastTap = null;
-      // Reduced motion: only the dragged node moves until release.
-      if (reducedMotion()) this.engine.suspend(true);
+      if (
+        (this.group[drag.index] >= 0 && this.options.communities) ||
+        reducedMotion()
+      )
+        this.engine.suspend(true);
       this.flush();
       this.store.commit();
       this.store.setDragging([this.nodes[drag.index].id]);
@@ -1153,8 +1309,35 @@ export class MeshView {
     const drag = this.drag;
     if (!drag || event.pointerId !== drag.pointer) return;
     event.preventDefault();
+    const point = this.local(event);
+    const hit =
+      "region" in drag &&
+      !drag.moved &&
+      event.type === "pointerup" &&
+      !this.options.follow &&
+      Math.hypot(point.x - drag.start.x, point.y - drag.start.y) <
+        DRAG_THRESHOLD
+        ? this.regionAt(drag.start)
+        : undefined;
     this.endDrag();
-    if (!drag.moved) return;
+    if ("region" in drag) {
+      if (hit && this.overview)
+        this.store.centerOn(
+          { x: hit.region.shape.x + hit.dx, y: hit.region.shape.y + hit.dy },
+          {
+            zoom: hit.region.groups.length > 1 ? GROUP_DRILL_ZOOM : 1.25,
+            animate: true,
+          },
+        );
+      return;
+    }
+    if (
+      !drag.moved ||
+      ("index" in drag &&
+        this.options.communities &&
+        this.group[drag.index] >= 0)
+    )
+      return;
     this.flush();
     this.persist();
   }
@@ -1163,22 +1346,59 @@ export class MeshView {
     const drag = this.drag;
     if (!drag) return;
     this.drag = null;
-    this.root.style.cursor = this.hovered >= 0 ? "grab" : "";
+    this.root.style.cursor = "";
+    this.hovered = this.hoveredRegion = -1;
     if (this.root.hasPointerCapture(drag.pointer))
       this.root.releasePointerCapture(drag.pointer);
     if (drag.moved) {
-      this.engine.suspend(false);
-      this.engine.release(drag.index);
-      this.store.setDragging([]);
+      if ("region" in drag) this.engine.releaseGroup();
+      else {
+        this.engine.suspend(false);
+        this.engine.release(drag.index);
+        this.store.setDragging([]);
+      }
     }
     this.invalidate();
   }
 
-  private hover(index: number) {
-    if (index === this.hovered) return;
+  private canDragRegion(region: Region) {
+    return (
+      this.options.backgroundDrag &&
+      region.groups.length === 1 &&
+      this.members[region.groups[0]].every((i) => !this.nodes[i].data.pinned)
+    );
+  }
+
+  private regionAt(point: Point) {
+    return this.communities.at(this.store.screenToWorld(point));
+  }
+
+  private hover(index: number, region?: Region) {
+    const group = region?.groups[0] ?? -1;
+    const cursor =
+      index >= 0 ||
+      (region && this.options.communities && this.canDragRegion(region))
+        ? "grab"
+        : region && this.overview
+          ? "pointer"
+          : "";
+    this.root.style.cursor = cursor;
+    if (index === this.hovered && group === this.hoveredRegion) return;
     this.hovered = index;
-    this.root.style.cursor = index >= 0 ? "grab" : "";
+    this.hoveredRegion = group;
     this.invalidate();
+  }
+
+  private overviewAt(zoom: number) {
+    return (
+      (this.options.communities
+        ? !this.options.focus &&
+          !this.options.follow &&
+          this.groupNames.length > 0
+        : this.nodes.length >= OVERVIEW_MIN_NODES &&
+          this.groupNames.length > 1) &&
+      zoom < (this.overview ? OVERVIEW_EXIT : OVERVIEW_ENTER)
+    );
   }
 
   // ---- Drawing ----
@@ -1233,9 +1453,40 @@ export class MeshView {
 
     const { x: vx, y: vy, zoom } = state.viewport;
     this.overview =
-      n >= OVERVIEW_MIN_NODES &&
-      this.groupNames.length > 1 &&
-      (this.overview ? zoom < OVERVIEW_EXIT : zoom < OVERVIEW_ENTER);
+      this.overviewAt(zoom) && !(this.drag && "index" in this.drag);
+    this.engine.setOverview(options.communities && this.overview);
+    const far =
+      options.communities &&
+      this.overview &&
+      zoom < (this.far ? GROUPS_EXIT : GROUPS_ENTER);
+    if (far !== this.far) this.communities.resetPairs();
+    this.far = far;
+    ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * vx, dpr * vy);
+    ctx.lineCap = "round";
+    const frame = options.onDraw && this.drawFrame(zoom, state.viewport);
+    if (this.overview || options.communities)
+      this.communities.prepare(
+        zoom,
+        far,
+        engine,
+        this.regionInput(),
+        options.decorations.radar,
+        this.overview,
+      );
+    else if (this.communities.displayed.length) this.communities.displayed = [];
+    if (this.overview)
+      return this.drawOverview(dpr, zoom, vx, vy, width, height, frame);
+    this.drawRegions(
+      zoom,
+      false,
+      -vx / zoom,
+      -vy / zoom,
+      (width - vx) / zoom,
+      (height - vy) / zoom,
+    );
+    if (options.communities && !options.focus && zoom < 1.15)
+      this.drawRegionLinks(zoom, true);
+
     const margin = 40 / zoom;
     const left = -vx / zoom - margin;
     const top = -vy / zoom - margin;
@@ -1245,6 +1496,21 @@ export class MeshView {
       x[i] >= left && x[i] <= right && y[i] >= top && y[i] <= bottom;
 
     const selection = state.selection;
+    const topology = this.neighborhoods;
+    const sparse =
+      topology && !options.focus
+        ? (this.neighborhoodLinks ??= meshNeighborhoodLinks(
+            topology,
+            (k) =>
+              !this.hidden[this.es[k]] &&
+              !this.hidden[this.et[k]] &&
+              edges[k].data?.shown !== false,
+          ))
+        : null;
+    const bundled = sparse && zoom < NEIGHBORHOOD_DETAIL;
+    const representatives =
+      sparse && !bundled ? sparse.representatives : undefined;
+    if (bundled) this.drawNeighborhoodLinks(zoom, left, top, right, bottom);
     const picked = new Uint8Array(n);
     for (let i = 0; i < n; i++)
       if (
@@ -1274,14 +1540,6 @@ export class MeshView {
     const highlight =
       this.matched && options.searchMode === "highlight" ? this.matched : null;
 
-    ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * vx, dpr * vy);
-    ctx.lineCap = "round";
-
-    const frame = options.onDraw && this.drawFrame(zoom, state.viewport);
-    if (this.overview && !this.drag)
-      return this.drawOverview(dpr, zoom, vx, vy, inView, frame);
-    this.bubbles = [];
-
     // Visible nodes, collected before drawing so decorations can sit under the dots.
     if (this.drawn.length < n) this.drawn = new Int32Array(n);
     this.drawnCount = 0;
@@ -1309,15 +1567,42 @@ export class MeshView {
         Math.min(y[a], y[b]) > bottom
       )
         continue;
-      this.drawnEdges.push(k);
       const data = edges[k].data;
       const selected = selection.edges.has(edges[k].id);
+      const incident =
+        selection.nodes.has(nodes[a].id) || selection.nodes.has(nodes[b].id);
+      const revealed = selected || incident || a === hovered || b === hovered;
+      const internal = this.group[a] >= 0 && this.group[a] === this.group[b];
+      if (
+        sparse &&
+        internal &&
+        !revealed &&
+        !sparse.shown.has(k) &&
+        !representatives?.has(k)
+      )
+        continue;
+      if (
+        options.communities &&
+        !options.focus &&
+        zoom < 1.15 &&
+        this.group[a] >= 0 &&
+        this.group[b] >= 0 &&
+        this.group[a] !== this.group[b] &&
+        !revealed &&
+        !picked[a] &&
+        !picked[b]
+      )
+        continue;
+      this.drawnEdges.push(k);
       let width = 1 + meshWeight(data) * 2;
       let color: string;
       if (selected) {
         color = "var(--primary)";
         width += 0.5;
-      } else if (lit && (a === hovered || b === hovered))
+      } else if (
+        (sparse && incident) ||
+        (lit && (a === hovered || b === hovered))
+      )
         color = "var(--primary)";
       else {
         const between = options.communities && this.group[a] !== this.group[b];
@@ -1330,6 +1615,7 @@ export class MeshView {
       }
       const dim =
         !selected &&
+        !(sparse && revealed) &&
         ((lit && !(lit[a] && lit[b])) ||
           (highlight && !(highlight[a] && highlight[b])));
       const key = `${color}|${Math.round(width * 2) / 2}|${dim ? 1 : 0}`;
@@ -1636,150 +1922,223 @@ export class MeshView {
     ctx.globalAlpha = 1;
   }
 
-  // Zoomed out: each community collapses into a bubble with its size and name.
+  private regionInput() {
+    const { nodes, edges, group, hidden, radius, es, et, members } = this;
+    return { nodes, edges, group, hidden, radius, es, et, members };
+  }
+
+  private drawRegions(
+    zoom: number,
+    overview: boolean,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ) {
+    const { ctx } = this;
+    for (const { region, dx, dy } of this.communities.displayed) {
+      const { shape } = region;
+      if (
+        shape.right + dx < left ||
+        shape.left + dx > right ||
+        shape.bottom + dy < top ||
+        shape.top + dy > bottom
+      )
+        continue;
+      const g = region.groups[0];
+      const hot =
+        g === this.hoveredRegion ||
+        (this.drag &&
+          "region" in this.drag &&
+          this.drag.region.groups[0] === g);
+      const color = this.colors.get(
+        this.options.colorBy === "uniform" || region.groups.length > 1
+          ? "var(--muted-foreground)"
+          : meshCategoryColor(
+              this.options.colorBy === "community"
+                ? this.groupNames[g]
+                : this.groupLabels[g],
+            ),
+      );
+      ctx.save();
+      ctx.translate(dx, dy);
+      ctx.lineJoin = "round";
+      ctx.globalAlpha = overview ? 0.24 : hot ? 0.13 : 0.06;
+      ctx.fillStyle = ctx.strokeStyle = color;
+      ctx.fill(shape.path);
+      ctx.globalAlpha = overview ? 0.64 : hot ? 0.52 : 0.22;
+      ctx.lineWidth = Math.min(1.25 / zoom, COMMUNITY_PADDING / 2);
+      ctx.stroke(shape.path);
+      if (overview && region.radar) {
+        const r =
+          Math.min(shape.right - shape.left, shape.bottom - shape.top) * 0.36;
+        drawRadar(
+          ctx,
+          shape.x,
+          shape.y,
+          r * 0.2,
+          r,
+          region.radar,
+          color,
+          1.5 / zoom,
+          0.65,
+        );
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawNeighborhoodLinks(
+    zoom: number,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ) {
+    const { ctx, engine } = this;
+    const { bundles } = this.neighborhoodLinks!;
+    if (!bundles.length) return;
+    if (engine.geometry !== this.bundleGeometry) {
+      this.bundleGeometry = engine.geometry;
+      this.neighborhoodCenters = this.neighborhoods!.lists.map((list) => {
+        let x = 0,
+          y = 0,
+          count = 0;
+        for (const i of list) {
+          if (this.hidden[i]) continue;
+          x += engine.x[i];
+          y += engine.y[i];
+          count++;
+        }
+        const group = this.group[list[0]];
+        return {
+          x: x / (count || 1),
+          y: y / (count || 1),
+          group,
+          dx: engine.groupX[group] ?? 0,
+          dy: engine.groupY[group] ?? 0,
+          count,
+        };
+      });
+    }
+    ctx.strokeStyle = this.colors.get("var(--muted-foreground)");
+    ctx.globalAlpha = 0.58;
+    for (const pair of bundles) {
+      const a = this.neighborhoodCenters[pair.a],
+        b = this.neighborhoodCenters[pair.b];
+      if (!a.count || !b.count) continue;
+      const ax = a.x + (engine.groupX[a.group] ?? 0) - a.dx;
+      const ay = a.y + (engine.groupY[a.group] ?? 0) - a.dy;
+      const bx = b.x + (engine.groupX[b.group] ?? 0) - b.dx;
+      const by = b.y + (engine.groupY[b.group] ?? 0) - b.dy;
+      if (
+        Math.max(ax, bx) < left ||
+        Math.min(ax, bx) > right ||
+        Math.max(ay, by) < top ||
+        Math.min(ay, by) > bottom
+      )
+        continue;
+      const dx = bx - ax,
+        dy = by - ay;
+      const length = Math.hypot(dx, dy);
+      if (length * zoom < 10) continue;
+      const start = Math.min(0.28, (12 * Math.sqrt(a.count)) / length);
+      const end = Math.min(0.28, (12 * Math.sqrt(b.count)) / length);
+      ctx.lineWidth = Math.min(3.5, 0.85 + Math.log2(pair.count) * 0.55) / zoom;
+      ctx.beginPath();
+      ctx.moveTo(ax + dx * start, ay + dy * start);
+      ctx.lineTo(bx - dx * end, by - dy * end);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawRegionLinks(zoom: number, detail: boolean) {
+    const { ctx } = this;
+    const indices = new Map<number, number>();
+    this.communities.displayed.forEach(({ region }, i) =>
+      region.groups.forEach((g) => indices.set(g, i)),
+    );
+    const stride = this.communities.displayed.length;
+    const links = new Map<number, number>();
+    for (const { a, b, count } of this.communities.links ?? []) {
+      const i = indices.get(a),
+        j = indices.get(b);
+      if (i === undefined || j === undefined || i === j) continue;
+      const key = Math.min(i, j) * stride + Math.max(i, j);
+      links.set(key, (links.get(key) ?? 0) + count);
+    }
+    ctx.globalAlpha = detail ? 0.27 : 0.58;
+    ctx.strokeStyle = this.colors.get(backboneColor);
+    for (const [key, count] of links) {
+      const a = this.communities.displayed[Math.floor(key / stride)],
+        b = this.communities.displayed[key % stride];
+      const x = a.region.shape.x + a.dx,
+        y = a.region.shape.y + a.dy;
+      const dx = b.region.shape.x + b.dx - x,
+        dy = b.region.shape.y + b.dy - y;
+      const start = regionExit(a.region.shape, dx, dy);
+      const end = 1 - regionExit(b.region.shape, -dx, -dy);
+      if (start >= end) continue;
+      ctx.lineWidth =
+        Math.min(1 + Math.log2(1 + count) * 0.65, detail ? 3 : 6) / zoom;
+      ctx.beginPath();
+      ctx.moveTo(x + dx * start, y + dy * start);
+      ctx.lineTo(x + dx * end, y + dy * end);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   private drawOverview(
     dpr: number,
     zoom: number,
     vx: number,
     vy: number,
-    inView: (i: number) => boolean,
+    width: number,
+    height: number,
     frame?: Omit<MeshDrawFrame, "layer">,
   ) {
-    const { ctx, engine, colors, nodes } = this;
-    const { x, y } = engine;
-    const groups = this.groupNames.length;
-    const sx = new Float64Array(groups);
-    const sy = new Float64Array(groups);
-    const count = new Float64Array(groups);
+    const { ctx, colors } = this;
     this.drawnCount = 0;
     this.drawnEdges = [];
-    ctx.globalAlpha = 1;
     if (frame) this.drawOverlay("under", frame);
-    ctx.globalAlpha = 0.35;
+    ctx.globalAlpha = 0.45;
     ctx.fillStyle = colors.get(mutedNode);
-    ctx.beginPath();
-    for (let i = 0; i < nodes.length; i++) {
-      if (this.hidden[i]) continue;
-      const g = this.group[i];
-      if (g >= 0) {
-        sx[g] += x[i];
-        sy[g] += y[i];
-        count[g]++;
-      }
-      if (!inView(i)) continue;
-      dot(ctx, x[i], y[i], Math.max(this.radius[i] * 0.6, 1 / zoom), zoom);
-    }
-    ctx.fill();
-
-    const bubbles: Bubble[] = [];
-    for (let g = 0; g < groups; g++)
-      if (count[g])
-        bubbles.push({
-          x: sx[g] / count[g],
-          y: sy[g] / count[g],
-          r: Math.max(24, Math.sqrt(count[g]) * 14),
-          group: g,
-        });
-    // Links between communities, thicker with more edges.
-    const between = new Map<number, number>();
-    for (let k = 0; k < this.es.length; k++) {
-      const a = this.es[k];
-      const b = this.et[k];
-      if (
-        a < 0 ||
-        b < 0 ||
-        this.hidden[a] ||
-        this.hidden[b] ||
-        this.edges[k].data?.shown === false
-      )
-        continue;
-      const ga = this.group[a];
-      const gb = this.group[b];
-      if (ga < 0 || gb < 0 || ga === gb) continue;
-      const key = Math.min(ga, gb) * groups + Math.max(ga, gb);
-      between.set(key, (between.get(key) ?? 0) + 1);
-    }
-    const byGroup = new Map(bubbles.map((b) => [b.group, b]));
-    ctx.globalAlpha = 0.6;
-    ctx.strokeStyle = colors.get(backboneColor);
-    for (const [key, links] of between) {
-      const a = byGroup.get(Math.floor(key / groups));
-      const b = byGroup.get(key % groups);
-      if (!a || !b) continue;
-      ctx.lineWidth = Math.min(1 + Math.sqrt(links), 8) / zoom;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-    }
-    // Each bubble averages visible members matching its first scored member's axes.
-    const radars = new Map<number, { sums: Float64Array; count: number }>();
-    if (this.options.decorations.radar)
-      nodes.forEach((node, i) => {
-        const g = this.group[i];
-        const scores = node.data.scores;
-        if (g < 0 || this.hidden[i] || !scores || scores.length < 3) return;
-        let radar = radars.get(g);
-        if (!radar) {
-          radar = { sums: new Float64Array(scores.length), count: 0 };
-          radars.set(g, radar);
-        }
-        if (scores.length !== radar.sums.length) return;
-        radar.count++;
-        for (let j = 0; j < scores.length; j++)
-          radar.sums[j] += Math.min(1, Math.max(0, scores[j] || 0));
-      });
-    const { colorBy } = this.options;
-    for (const bubble of bubbles) {
-      const g = bubble.group;
-      const color = colors.get(
-        colorBy === "uniform"
-          ? "var(--muted-foreground)"
-          : meshCategoryColor(
-              colorBy === "community"
-                ? this.groupNames[g]
-                : this.groupLabels[g],
-            ),
-      );
-      ctx.globalAlpha = 0.28;
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(bubble.x, bubble.y, bubble.r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 0.9;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.5 / zoom;
-      ctx.stroke();
-      const radar = radars.get(g);
-      if (radar)
-        drawRadar(
-          ctx,
-          bubble.x,
-          bubble.y,
-          bubble.r * 0.2,
-          bubble.r * 0.92,
-          Array.from(radar.sums, (sum) => sum / radar.count),
-          color,
-          1.5 / zoom,
-          0.8,
-        );
-    }
-    this.bubbles = bubbles;
-
+    if (this.communities.loose) ctx.fill(this.communities.loose);
     ctx.globalAlpha = 1;
+    this.drawRegionLinks(zoom, false);
+    this.drawRegions(
+      zoom,
+      true,
+      -vx / zoom,
+      -vy / zoom,
+      (width - vx) / zoom,
+      (height - vy) / zoom,
+    );
     if (frame) this.drawOverlay("over", frame);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.font = `500 13px ${this.fontFamily()}`;
+    ctx.font = `500 12px ${this.fontFamily()}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillStyle = colors.get("var(--foreground)");
-    for (const bubble of bubbles) {
-      const px = bubble.x * zoom + vx;
-      const py = bubble.y * zoom + vy;
-      ctx.fillText(this.groupLabels[bubble.group], px, py - 7);
+    for (const { region, dx, dy } of this.communities.displayed) {
+      const { shape } = region;
+      const x = (shape.x + dx) * zoom + vx,
+        y = (shape.y + dy) * zoom + vy;
+      if (x < 0 || x > width || y < 0 || y > height) continue;
+      const space = (shape.right - shape.left) * zoom;
+      if (space < 14 || (shape.bottom - shape.top) * zoom < 12) continue;
+      const label =
+        region.groups.length > 1
+          ? `${region.groups.length} communities`
+          : this.groupLabels[region.groups[0]];
+      const room = space >= 65 && (shape.bottom - shape.top) * zoom >= 32;
+      if (room) {
+        ctx.fillStyle = colors.get("var(--foreground)");
+        ctx.fillText(label, x, y - 7, space - 8);
+      }
       ctx.fillStyle = colors.get("var(--muted-foreground)");
-      ctx.fillText(String(count[bubble.group]), px, py + 9);
-      ctx.fillStyle = colors.get("var(--foreground)");
+      ctx.fillText(String(region.count), x, y + (room ? 8 : 0), space);
     }
   }
 }
