@@ -1527,15 +1527,26 @@ export class MeshView {
     const hovered =
       this.hovered >= 0 && !this.hidden[this.hovered] ? this.hovered : -1;
     let lit: Uint8Array | null = null;
+    let secondHop: Uint8Array | null = null;
     if (options.hoverHighlight && hovered >= 0) {
       lit = new Uint8Array(n);
+      secondHop = new Uint8Array(n);
       lit[hovered] = 1;
       for (
         let p = this.shownStart[hovered];
         p < this.shownStart[hovered + 1];
         p++
-      )
-        lit[this.shown[p]] = 1;
+      ) {
+        const neighbor = this.shown[p];
+        if (this.hidden[neighbor] || lit[neighbor]) continue;
+        lit[neighbor] = 1;
+        for (
+          let q = this.shownStart[neighbor];
+          q < this.shownStart[neighbor + 1];
+          q++
+        )
+          secondHop[this.shown[q]] = 1;
+      }
     }
     const highlight =
       this.matched && options.searchMode === "highlight" ? this.matched : null;
@@ -1596,15 +1607,21 @@ export class MeshView {
       this.drawnEdges.push(k);
       let width = 1 + meshWeight(data) * 2;
       let color: string;
+      // The nearer endpoint determines the edge highlight, even in cycles.
+      let alpha = 1;
       if (selected) {
         color = "var(--primary)";
         width += 0.5;
-      } else if (
-        (sparse && incident) ||
-        (lit && (a === hovered || b === hovered))
-      )
+      } else if (sparse && incident) {
         color = "var(--primary)";
-      else {
+      } else if (lit && (lit[a] || lit[b])) {
+        color = "var(--primary)";
+        if (a !== hovered && b !== hovered) alpha = 0.4;
+      } else if (secondHop && (secondHop[a] || secondHop[b])) {
+        color = "var(--primary)";
+        alpha = 0.2;
+      } else {
+        if (lit) alpha = 0.25;
         const between = options.communities && this.group[a] !== this.group[b];
         color =
           data?.kind === "backbone" || between
@@ -1613,21 +1630,23 @@ export class MeshView {
               ? weakEdgeColor
               : edgeColor;
       }
-      const dim =
+      if (
         !selected &&
         !(sparse && revealed) &&
-        ((lit && !(lit[a] && lit[b])) ||
-          (highlight && !(highlight[a] && highlight[b])));
-      const key = `${color}|${Math.round(width * 2) / 2}|${dim ? 1 : 0}`;
+        highlight &&
+        !(highlight[a] && highlight[b])
+      )
+        alpha = Math.min(alpha, 0.25);
+      const key = `${color}|${Math.round(width * 2) / 2}|${alpha}`;
       let batch = batches.get(key);
       if (!batch) batches.set(key, (batch = []));
       batch.push(x[a], y[a], x[b], y[b]);
     }
     for (const [key, coords] of batches) {
-      const [color, width, dim] = key.split("|");
+      const [color, width, alpha] = key.split("|");
       ctx.strokeStyle = colors.get(color);
       ctx.lineWidth = Math.max(+width, 0.6 / zoom);
-      ctx.globalAlpha = dim === "1" ? 0.25 : 1;
+      ctx.globalAlpha = +alpha;
       ctx.beginPath();
       for (let p = 0; p < coords.length; p += 4) {
         ctx.moveTo(coords[p], coords[p + 1]);

@@ -156,7 +156,7 @@ export type MeshGraphProps = Omit<
   labels?: "auto" | "always" | "never";
   // 0..2; scales how many labels show at once.
   labelDensity?: number;
-  // Obsidian-style: hovering dims everything but the node and its neighbours.
+  // Hover keeps direct neighbours bright and fades connecting edges over three hops.
   hoverHighlight?: boolean;
   // Local graph: only nodes within `depth` links of `focus` stay visible.
   focus?: string | null;
