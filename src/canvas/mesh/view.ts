@@ -116,6 +116,7 @@ const edgeColor =
 const weakEdgeColor =
   "color-mix(in srgb, var(--muted-foreground) 38%, var(--background))";
 const backboneColor = `color-mix(in srgb, var(--chart-5) 65%, ${edgeColor})`;
+const edgeColors = [edgeColor, weakEdgeColor, backboneColor, "var(--primary)"];
 const mutedNode =
   "color-mix(in srgb, var(--muted-foreground) 50%, var(--background))";
 
@@ -280,6 +281,14 @@ export class MeshView {
   private drawn = new Int32Array(0);
   private drawnCount = 0;
   private drawnEdges: number[] = [];
+  private picked = new Uint8Array(0);
+  private lit = new Uint8Array(0);
+  private secondHop = new Uint8Array(0);
+  private charted = new Uint8Array(0);
+  private edgeBatches: number[][] = [];
+  private edgeOrder: number[] = [];
+  private dots = new Map<string, number[]>();
+  private rings: number[] = [];
   private frame = 0;
   private lastViewport = 0;
   private busyTimer = 0;
@@ -805,17 +814,17 @@ export class MeshView {
       ),
       layout: options.layout,
       communities: options.communities,
-      overview:
-        options.communities &&
-        this.overviewAt(this.store.getState().viewport.zoom),
-      preservePositions: !!saved && restore && !missing.length,
+      preservePositions: !!saved && restore,
       rearrange: scatter,
       keepAlpha: !fresh && !restore,
-      reheat: scatter
-        ? 0
-        : (reheat ?? (before ? 0.45 : missing.length ? 0.3 : 0)),
+      reheat:
+        scatter || (saved && restore && !missing.length)
+          ? 0
+          : (reheat ?? (before ? 0.45 : missing.length ? 0.3 : 0)),
       local:
-        !fresh && missing.length && missing.length <= 48 ? missing : undefined,
+        missing.length && (restore || (!fresh && missing.length <= 48))
+          ? missing
+          : undefined,
     });
     if (saved && nodes.some((node, i) => !!node.data.pinned !== !!pinned[i])) {
       this.syncing = true;
@@ -877,7 +886,7 @@ export class MeshView {
       this.hover(-1);
       this.lastTap = null;
       this.drawnCount = 0;
-      this.drawnEdges = [];
+      this.drawnEdges.length = 0;
       const { snapshot } = this.options;
       if (snapshot === "loading" || this.pending) {
         this.pending ??= { before };
@@ -1006,8 +1015,10 @@ export class MeshView {
     if (
       radius.length !== this.radius.length ||
       radius.some((r, i) => r !== this.radius[i])
-    )
+    ) {
       this.radius = radius;
+      this.communities.invalidate();
+    }
     // Give the 24 best-connected matches priority in the label budget.
     this.forced = new Set(
       this.matched
@@ -1038,7 +1049,7 @@ export class MeshView {
           this.store.fitView({ animate: true });
       }
       if (!this.drag) this.persist();
-    } else if (!this.syncTimer)
+    } else if (!this.drag?.moved && !this.syncTimer)
       this.syncTimer = window.setTimeout(
         () => this.flush(),
         Math.max(0, SYNC_MS - (performance.now() - this.lastSync)),
@@ -1270,7 +1281,8 @@ export class MeshView {
     const world = this.store.screenToWorld(point);
     if ("region" in drag) {
       if (!this.canDragRegion(drag.region)) return;
-      if (!drag.moved) {
+      const start = !drag.moved;
+      if (start) {
         drag.moved = true;
         this.flush();
         this.store.commit();
@@ -1279,7 +1291,9 @@ export class MeshView {
         drag.region.groups[0],
         world.x - drag.offset.x,
         world.y - drag.offset.y,
+        drag.offset,
         reducedMotion(),
+        start,
       );
       return;
     }
@@ -1287,11 +1301,6 @@ export class MeshView {
     if (start) {
       drag.moved = true;
       this.lastTap = null;
-      if (
-        (this.group[drag.index] >= 0 && this.options.communities) ||
-        reducedMotion()
-      )
-        this.engine.suspend(true);
       this.flush();
       this.store.commit();
       this.store.setDragging([this.nodes[drag.index].id]);
@@ -1301,6 +1310,7 @@ export class MeshView {
       world.x - drag.offset.x,
       world.y - drag.offset.y,
       start,
+      reducedMotion(),
     );
     this.invalidate();
   }
@@ -1319,6 +1329,7 @@ export class MeshView {
         DRAG_THRESHOLD
         ? this.regionAt(drag.start)
         : undefined;
+    if (drag.moved) this.flush();
     this.endDrag();
     if ("region" in drag) {
       if (hit && this.overview)
@@ -1338,7 +1349,6 @@ export class MeshView {
         this.group[drag.index] >= 0)
     )
       return;
-    this.flush();
     this.persist();
   }
 
@@ -1353,7 +1363,6 @@ export class MeshView {
     if (drag.moved) {
       if ("region" in drag) this.engine.releaseGroup();
       else {
-        this.engine.suspend(false);
         this.engine.release(drag.index);
         this.store.setDragging([]);
       }
@@ -1454,7 +1463,6 @@ export class MeshView {
     const { x: vx, y: vy, zoom } = state.viewport;
     this.overview =
       this.overviewAt(zoom) && !(this.drag && "index" in this.drag);
-    this.engine.setOverview(options.communities && this.overview);
     const far =
       options.communities &&
       this.overview &&
@@ -1511,7 +1519,13 @@ export class MeshView {
     const representatives =
       sparse && !bundled ? sparse.representatives : undefined;
     if (bundled) this.drawNeighborhoodLinks(zoom, left, top, right, bottom);
-    const picked = new Uint8Array(n);
+    if (this.picked.length !== n) {
+      this.picked = new Uint8Array(n);
+      this.lit = new Uint8Array(n);
+      this.secondHop = new Uint8Array(n);
+      this.charted = new Uint8Array(n);
+    }
+    const picked = this.picked.fill(0);
     for (let i = 0; i < n; i++)
       if (
         selection.nodes.has(nodes[i].id) ||
@@ -1529,8 +1543,8 @@ export class MeshView {
     let lit: Uint8Array | null = null;
     let secondHop: Uint8Array | null = null;
     if (options.hoverHighlight && hovered >= 0) {
-      lit = new Uint8Array(n);
-      secondHop = new Uint8Array(n);
+      lit = this.lit.fill(0);
+      secondHop = this.secondHop.fill(0);
       lit[hovered] = 1;
       for (
         let p = this.shownStart[hovered];
@@ -1558,8 +1572,10 @@ export class MeshView {
       if (!this.hidden[i] && inView(i)) this.drawn[this.drawnCount++] = i;
 
     // Edges, batched by colour, width and dimming.
-    const batches = new Map<string, number[]>();
-    this.drawnEdges = [];
+    const { edgeBatches, edgeOrder } = this;
+    for (const key of edgeOrder) edgeBatches[key].length = 0;
+    edgeOrder.length = 0;
+    this.drawnEdges.length = 0;
     for (let k = 0; k < edges.length; k++) {
       const a = this.es[k];
       const b = this.et[k];
@@ -1606,29 +1622,25 @@ export class MeshView {
         continue;
       this.drawnEdges.push(k);
       let width = 1 + meshWeight(data) * 2;
-      let color: string;
+      if (selected) width += 0.5;
       // The nearer endpoint determines the edge highlight, even in cycles.
+      let color = 3;
       let alpha = 1;
-      if (selected) {
-        color = "var(--primary)";
-        width += 0.5;
-      } else if (sparse && incident) {
-        color = "var(--primary)";
-      } else if (lit && (lit[a] || lit[b])) {
-        color = "var(--primary)";
-        if (a !== hovered && b !== hovered) alpha = 0.4;
-      } else if (secondHop && (secondHop[a] || secondHop[b])) {
-        color = "var(--primary)";
-        alpha = 0.2;
-      } else {
-        if (lit) alpha = 0.25;
-        const between = options.communities && this.group[a] !== this.group[b];
-        color =
-          data?.kind === "backbone" || between
-            ? backboneColor
-            : !data?.learned && (data?.coverage ?? 1) < 0.55
-              ? weakEdgeColor
-              : edgeColor;
+      if (!selected && !(sparse && incident)) {
+        if (lit && (lit[a] || lit[b])) {
+          if (a !== hovered && b !== hovered) alpha = 0.4;
+        } else if (secondHop && (secondHop[a] || secondHop[b])) {
+          alpha = 0.2;
+        } else {
+          if (lit) alpha = 0.25;
+          color =
+            data?.kind === "backbone" ||
+            (options.communities && this.group[a] !== this.group[b])
+              ? 2
+              : !data?.learned && (data?.coverage ?? 1) < 0.55
+                ? 1
+                : 0;
+        }
       }
       if (
         !selected &&
@@ -1637,16 +1649,18 @@ export class MeshView {
         !(highlight[a] && highlight[b])
       )
         alpha = Math.min(alpha, 0.25);
-      const key = `${color}|${Math.round(width * 2) / 2}|${alpha}`;
-      let batch = batches.get(key);
-      if (!batch) batches.set(key, (batch = []));
+      // Pack half-pixel widths, four colours and opacity in five-percent steps.
+      const key =
+        Math.round(width * 2) * 128 + color * 32 + Math.round(alpha * 20);
+      const batch = (edgeBatches[key] ??= []);
+      if (!batch.length) edgeOrder.push(key);
       batch.push(x[a], y[a], x[b], y[b]);
     }
-    for (const [key, coords] of batches) {
-      const [color, width, alpha] = key.split("|");
-      ctx.strokeStyle = colors.get(color);
-      ctx.lineWidth = Math.max(+width, 0.6 / zoom);
-      ctx.globalAlpha = +alpha;
+    for (const key of edgeOrder) {
+      const coords = edgeBatches[key];
+      ctx.strokeStyle = colors.get(edgeColors[(key >> 5) & 3]);
+      ctx.lineWidth = Math.max((key >> 7) / 2, 0.6 / zoom);
+      ctx.globalAlpha = (key & 31) / 20;
       ctx.beginPath();
       for (let p = 0; p < coords.length; p += 4) {
         ctx.moveTo(coords[p], coords[p + 1]);
@@ -1663,8 +1677,9 @@ export class MeshView {
     const charted = this.drawDecorations(art, zoom, picked, lit, highlight);
 
     // Dots, batched by colour and dimming.
-    const dots = new Map<string, number[]>();
-    const rings: number[] = [];
+    const { dots, rings } = this;
+    rings.length = 0;
+    for (const batch of dots.values()) batch.length = 0;
     for (let k = 0; k < this.drawnCount; k++) {
       const i = this.drawn[k];
       const dim = lit !== null && !lit[i];
@@ -1676,6 +1691,10 @@ export class MeshView {
     }
     const minRadius = 1 / zoom;
     for (const [key, list] of dots) {
+      if (!list.length) {
+        dots.delete(key);
+        continue;
+      }
       const [color, dim] = key.split("|");
       ctx.fillStyle = colors.get(color);
       ctx.globalAlpha = dim === "1" ? 0.3 : 1;
@@ -1777,7 +1796,7 @@ export class MeshView {
     const { ctx, nodes, colors } = this;
     const { x, y } = this.engine;
     const { glow, radar } = this.options.decorations;
-    const charted = new Uint8Array(nodes.length);
+    const charted = this.charted.fill(0);
     if (!glow && !radar) return charted;
     for (const i of art) {
       const r = this.radius[i];
@@ -1824,14 +1843,8 @@ export class MeshView {
       const image = this.artwork.get(url);
       if (!image) continue;
       const alpha = this.artAlpha(i, lit, highlight);
-      ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.beginPath();
-      ctx.arc(x[i], y[i], r, 0, Math.PI * 2);
-      ctx.clip();
       ctx.drawImage(image, x[i] - r, y[i] - r, r * 2, r * 2);
-      ctx.restore();
-      ctx.globalAlpha = alpha;
       ctx.strokeStyle = colors.get(this.nodeColor(i, !!picked[i]));
       ctx.lineWidth = Math.max(r * 0.16, 1.5 / zoom);
       ctx.beginPath();
@@ -1989,6 +2002,7 @@ export class MeshView {
       ctx.lineWidth = Math.min(1.25 / zoom, COMMUNITY_PADDING / 2);
       ctx.stroke(shape.path);
       if (overview && region.radar) {
+        if (shape.contours) ctx.clip(shape.path);
         const r =
           Math.min(shape.right - shape.left, shape.bottom - shape.top) * 0.36;
         drawRadar(
@@ -2097,7 +2111,9 @@ export class MeshView {
       const dx = b.region.shape.x + b.dx - x,
         dy = b.region.shape.y + b.dy - y;
       const start = regionExit(a.region.shape, dx, dy);
-      const end = 1 - regionExit(b.region.shape, -dx, -dy);
+      const reverse = regionExit(b.region.shape, -dx, -dy);
+      if (start === undefined || reverse === undefined) continue;
+      const end = 1 - reverse;
       if (start >= end) continue;
       ctx.lineWidth =
         Math.min(1 + Math.log2(1 + count) * 0.65, detail ? 3 : 6) / zoom;
@@ -2120,7 +2136,7 @@ export class MeshView {
   ) {
     const { ctx, colors } = this;
     this.drawnCount = 0;
-    this.drawnEdges = [];
+    this.drawnEdges.length = 0;
     if (frame) this.drawOverlay("under", frame);
     ctx.globalAlpha = 0.45;
     ctx.fillStyle = colors.get(mutedNode);

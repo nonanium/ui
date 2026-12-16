@@ -5,6 +5,7 @@ import type { MeshLayout } from "./simulation.js";
 export type MeshRuntimeMessage =
   | {
       type: "tick";
+      indices?: Int32Array;
       x: Float64Array;
       y: Float64Array;
       revision: number;
@@ -25,6 +26,7 @@ export function meshRuntime(
   scope: MeshRuntimeScope,
   chunkMs: number,
   outlinePadding: number,
+  limitFrames = false,
 ) {
   type State = {
     n: number;
@@ -65,7 +67,6 @@ export function meshRuntime(
 
   type Body = {
     members: number[];
-    corners: number[];
     x: number;
     y: number;
     rx: number;
@@ -85,6 +86,7 @@ export function meshRuntime(
   const GOLDEN = Math.PI * (3 - Math.sqrt(5));
   const THETA2 = 0.81;
   const ALPHA_MIN = 0.001;
+  const CONTACT_STEP = 12;
   const hash = (value: string) => {
     let h = 0;
     for (let i = 0; i < value.length; i++)
@@ -159,7 +161,8 @@ export function meshRuntime(
       const a = ls[k];
       const b = lt[k];
       const between = s.communities && s.group[a] !== s.group[b];
-      if (!between) s.localLinks.push(k);
+      if (!between || (s.group[a] >= 0 && s.group[b] >= 0))
+        s.localLinks.push(k);
       else {
         const lone = s.group[a] < 0 ? a : s.group[b] < 0 ? b : -1;
         if (
@@ -187,6 +190,7 @@ export function meshRuntime(
             layout.springStrength *
             Math.pow(score, layout.springExponent) *
             (bridge ? layout.bridgeStrength : 1);
+      if (between) s.lstr[k] *= layout.communityStrength;
       const priority = s.priority[k];
       if (priority !== undefined && priority < 255 && !between) {
         const districts = s.neighborhood[a] !== s.neighborhood[b];
@@ -292,16 +296,29 @@ export function meshRuntime(
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    // Retain stationary sources within charge range, not the entire library.
+    const local =
+      interactive && s.communities && s.active?.some(Boolean) ? s.active : null;
     for (let i = 0; i < n; i++) {
+      if (local && !local[i]) continue;
       if (x[i] < minX) minX = x[i];
       if (y[i] < minY) minY = y[i];
       if (x[i] > maxX) maxX = x[i];
       if (y[i] > maxY) maxY = y[i];
     }
+    if (local) {
+      const margin = gap(s) + 4 * s.layout.nodeSpacing;
+      minX -= margin;
+      minY -= margin;
+      maxX += margin;
+      maxY += margin;
+    }
     qreserve(n * 2 + 8);
     qn = 0;
     const root = qnew(minX, minY, Math.max(maxX - minX, maxY - minY) + 1);
     for (let i = 0; i < n; i++) {
+      if (local && (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY))
+        continue;
       let q = root;
       for (let depth = 0; ; depth++) {
         if (qtype[q] === 0) {
@@ -358,25 +375,28 @@ export function meshRuntime(
 
   function charge(s: State, i: number, strength: number) {
     const { x, y, vx, vy } = s;
+    // Fade distant communities out so a long drag doesn't scatter the entire map.
+    const range = gap(s) + 4 * s.layout.nodeSpacing;
+    const cross = (group: number, d2: number) => {
+      if (!s.communities || group === s.group[i]) return 1;
+      const falloff = Math.max(0, 1 - d2 / (range * range));
+      return (group === -2 ? 1.25 : 1.75) * falloff * falloff;
+    };
     const xi = x[i];
     const yi = y[i];
     let top = 0;
     stack[top++] = 0;
     while (top > 0) {
       const q = stack[--top];
-      if (
-        qmass[q] === 0 ||
-        (s.communities && qgroup[q] !== -2 && qgroup[q] !== s.group[i])
-      )
-        continue;
+      if (!qmass[q]) continue;
       const dx = qcx[q] - xi;
       const dy = qcy[q] - yi;
       let l = dx * dx + dy * dy;
       const w = qsize[q];
       if (qtype[q] === 2) {
-        if ((!s.communities || qgroup[q] !== -2) && (w * w) / THETA2 < l) {
+        if (w * w < THETA2 * l) {
           if (l < 1) l = Math.sqrt(l);
-          const f = (strength * qmass[q]) / l;
+          const f = (strength * qmass[q] * cross(qgroup[q], l)) / l;
           vx[i] += dx * f;
           vy[i] += dy * f;
         } else {
@@ -388,7 +408,7 @@ export function meshRuntime(
         continue;
       }
       for (let j = qpoint[q]; j >= 0; j = chain[j]) {
-        if (j === i || (s.communities && s.group[i] !== s.group[j])) continue;
+        if (j === i) continue;
         let ex = x[j] - xi;
         let ey = y[j] - yi;
         if (ex === 0 && ey === 0) {
@@ -397,7 +417,7 @@ export function meshRuntime(
         }
         let d = ex * ex + ey * ey;
         if (d < 1) d = Math.sqrt(d);
-        const f = strength / d;
+        const f = (strength * cross(s.group[j], d)) / d;
         vx[i] += ex * f;
         vy[i] += ey * f;
       }
@@ -435,10 +455,6 @@ export function meshRuntime(
           for (let j = head[key(cx + ox, cy + oy)]; j >= 0; j = nextInCell[j]) {
             if (
               j === i ||
-              (s.communities &&
-                s.group[i] >= 0 &&
-                s.group[j] >= 0 &&
-                s.group[i] !== s.group[j]) ||
               Math.floor(x[j] / cell) !== cx + ox ||
               Math.floor(y[j] / cell) !== cy + oy
             )
@@ -469,6 +485,124 @@ export function meshRuntime(
     }
   }
 
+  // Project facing songs onto a shared, bendable boundary along the contact normal.
+  function pressBorders(s: State) {
+    const { x, y, vx, vy, radius, active, pinned, hold } = s;
+    const ordered = s.bodies.filter((b) => b.members.length);
+    for (const body of ordered) measureBody(s, body);
+    ordered.sort((a, b) => a.x - a.rx - (b.x - b.rx));
+    const margin = outlinePadding + 4;
+    const fixed = (i: number) => pinned[i] || hold[i] || (active && !active[i]);
+    for (let k = 0; k < ordered.length; k++) {
+      const a = ordered[k];
+      for (let j = k + 1; j < ordered.length; j++) {
+        const b = ordered[j];
+        if (b.x - a.x > a.rx + b.rx + 8) break;
+        if (Math.abs(b.y - a.y) > a.ry + b.ry + 8) continue;
+        if (
+          active &&
+          !a.members.some((i) => active[i]) &&
+          !b.members.some((i) => active[i])
+        )
+          continue;
+        const dx = b.x - a.x,
+          dy = b.y - a.y;
+        const distance = Math.hypot(dx, dy);
+        const nx = distance ? dx / distance : 1,
+          ny = distance ? dy / distance : 0;
+        // Sample each side in narrow strips, spreading pressure only to nearby strips.
+        const step = 16;
+        const strips = new Map<
+          number,
+          { left: number; right: number; fixedLeft: number; fixedRight: number }
+        >();
+        const lateral = (i: number) =>
+          Math.round((ny * (x[i] - a.x) - nx * (y[i] - a.y)) / step);
+        const along = (i: number) => nx * x[i] + ny * y[i];
+        for (const body of [a, b]) {
+          for (const i of body.members) {
+            const u = along(i),
+              v = lateral(i);
+            const anchored = fixed(i);
+            for (let d = -3; d <= 3; d++) {
+              let strip = strips.get(v + d);
+              if (!strip)
+                strips.set(
+                  v + d,
+                  (strip = {
+                    left: -Infinity,
+                    right: Infinity,
+                    fixedLeft: -Infinity,
+                    fixedRight: Infinity,
+                  }),
+                );
+              const reach = radius[i] + margin - 2 * d * d;
+              if (body === a) {
+                strip.left = Math.max(strip.left, u + reach);
+                if (anchored)
+                  strip.fixedLeft = Math.max(strip.fixedLeft, u + reach);
+              } else {
+                strip.right = Math.min(strip.right, u - reach);
+                if (anchored)
+                  strip.fixedRight = Math.min(strip.fixedRight, u - reach);
+              }
+            }
+          }
+        }
+        for (const body of [a, b]) {
+          const sign = body === a ? 1 : -1;
+          for (const i of body.members) {
+            if (fixed(i)) continue;
+            const strip = strips.get(lateral(i))!;
+            if (strip.left <= strip.right) continue;
+            const split = (strip.left + strip.right) / 2;
+            const boundary =
+              body === a
+                ? Math.min(Math.max(split, strip.fixedLeft), strip.fixedRight)
+                : Math.max(Math.min(split, strip.fixedRight), strip.fixedLeft);
+            const depth = sign * (along(i) - boundary) + radius[i] + margin;
+            if (depth <= 0) continue;
+            const push = sign * Math.min(depth, CONTACT_STEP);
+            x[i] -= push * nx;
+            y[i] -= push * ny;
+            const speed = sign * (vx[i] * nx + vy[i] * ny);
+            if (speed > 0) {
+              vx[i] -= sign * speed * nx;
+              vy[i] -= sign * speed * ny;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Bound the grip along its travel ray so a jump cannot skip a pinned obstacle.
+  function limitGrip(s: State, grip: ReturnType<typeof grab>) {
+    const dx = grip.x - grip.body.tx,
+      dy = grip.y - grip.body.ty;
+    let distance = Math.hypot(dx, dy);
+    if (!distance || !grip.anchors.length) return grip;
+    const nx = dx / distance,
+      ny = dy / distance;
+    for (const i of grip.anchors) {
+      const x = s.x[i] - grip.cx,
+        y = s.y[i] - grip.cy;
+      const ahead = x * nx + y * ny;
+      if (ahead <= 0) continue;
+      const side = x * ny - y * nx;
+      const radius = Math.min(
+        Math.hypot(x, y),
+        s.radius[i] + 2 * outlinePadding + grip.extent * 0.55,
+      );
+      if (Math.abs(side) >= radius) continue;
+      distance = Math.min(
+        distance,
+        Math.max(0, ahead - Math.sqrt(radius * radius - side * side)),
+      );
+    }
+    return { x: grip.body.tx + nx * distance, y: grip.body.ty + ny * distance };
+  }
+
   function tick(s: State) {
     const {
       n,
@@ -487,6 +621,7 @@ export function meshRuntime(
       layout,
     } = s;
     const alpha = s.alpha;
+    const target = drag && limitGrip(s, drag);
     for (const k of s.localLinks) {
       const a = ls[k];
       const b = lt[k];
@@ -521,6 +656,17 @@ export function meshRuntime(
       district.x = x / district.members.length;
       district.y = y / district.members.length;
     }
+    for (const body of s.bodies) {
+      if (!body.members.length) continue;
+      let cx = 0,
+        cy = 0;
+      for (const i of body.members) {
+        cx += x[i];
+        cy += y[i];
+      }
+      body.x = cx / body.members.length;
+      body.y = cy / body.members.length;
+    }
     const gravity = 0.035 * layout.gravity * s.gravityScale * alpha;
     for (let i = 0; i < n; i++) {
       if ((active && !active[i]) || pinned[i] || hold[i]) {
@@ -548,11 +694,24 @@ export function meshRuntime(
           vy[i] += (dy * pull) / distance;
         }
       }
-      vx[i] *= 0.5;
-      vy[i] *= 0.5;
+      if (drag && target && body === drag.body) {
+        vx[i] += (target.x + drag.offsetX[i] - x[i]) * drag.pull[i];
+        vy[i] += (target.y + drag.offsetY[i] - y[i]) * drag.pull[i];
+      }
+      vx[i] *= 0.68;
+      vy[i] *= 0.68;
+      if (body && interactive && draggedNode < 0) {
+        // Keep both sides of a contact within one projection step.
+        const speed = Math.hypot(vx[i], vy[i]);
+        if (speed > CONTACT_STEP) {
+          vx[i] *= CONTACT_STEP / speed;
+          vy[i] *= CONTACT_STEP / speed;
+        }
+      }
       x[i] += vx[i];
       y[i] += vy[i];
     }
+    if (s.bodies.length > 1 && interactive && draggedNode < 0) pressBorders(s);
     s.dirty = true;
   }
 
@@ -665,7 +824,6 @@ export function meshRuntime(
   function buildBodies(s: State) {
     s.bodies = Array.from({ length: s.communities ? groupCount : 0 }, () => ({
       members: [],
-      corners: [],
       x: 0,
       y: 0,
       rx: 0,
@@ -694,28 +852,16 @@ export function meshRuntime(
     measureBodies(s);
   }
 
-  const cornerDirections = Array.from(
-    { length: 8 },
-    (_, k) =>
-      [Math.cos((k * Math.PI) / 4), Math.sin((k * Math.PI) / 4)] as const,
-  );
-
-  const extremes = new Float64Array(cornerDirections.length);
-
-  function measureBodies(s: State, corners = false) {
-    for (const body of s.bodies) measureBody(s, body, corners);
+  function measureBodies(s: State) {
+    for (const body of s.bodies) measureBody(s, body);
   }
 
-  function measureBody(s: State, body: Body, corners = false) {
+  function measureBody(s: State, body: Body) {
     let left = Infinity,
       top = Infinity,
       right = -Infinity,
       bottom = -Infinity;
     body.fixed = false;
-    if (corners) {
-      extremes.fill(-Infinity);
-      body.corners.length = 0;
-    }
     for (const i of body.members) {
       const r = s.radius[i] + outlinePadding;
       const x = s.x[i],
@@ -725,15 +871,6 @@ export function meshRuntime(
       top = Math.min(top, y - r);
       bottom = Math.max(bottom, y + r);
       body.fixed ||= !!(s.pinned[i] || s.hold[i]);
-      if (!corners) continue;
-      for (let k = 0; k < cornerDirections.length; k++) {
-        const [dx, dy] = cornerDirections[k];
-        const projection = x * dx + y * dy + r;
-        if (projection > extremes[k]) {
-          extremes[k] = projection;
-          body.corners[k] = i;
-        }
-      }
     }
     body.x = (left + right) / 2;
     body.y = (top + bottom) / 2;
@@ -761,35 +898,11 @@ export function meshRuntime(
     }
   }
 
-  function repelBodies(s: State, alpha: number, corners: boolean) {
+  function repelBodies(s: State, alpha: number) {
     const charge = s.layout.repulsion * alpha;
     if (!(charge > 0) || s.bodies.length < 2) return;
     const range = gap(s) + 115;
-    const pushCorner = (
-      body: Body,
-      other: Body,
-      dx: number,
-      dy: number,
-      force: number,
-    ) => {
-      for (let k = 0; k < body.corners.length; k++) {
-        const i = body.corners[k];
-        if (body.corners.indexOf(i) !== k) continue;
-        const x = s.x[i] - body.x,
-          y = s.y[i] - body.y;
-        const facing = (x * dx + y * dy) / (Math.hypot(x, y) || 1);
-        if (facing <= 0) continue;
-        const distance = Math.hypot(
-          Math.max(0, Math.abs(s.x[i] - other.x) - other.rx),
-          Math.max(0, Math.abs(s.y[i] - other.y) - other.ry),
-        );
-        const push = force * facing ** 2 * Math.max(0, 1 - distance / range);
-        s.vx[i] -= dx * push;
-        s.vy[i] -= dy * push;
-      }
-    };
     const repelPair = (a: Body, b: Body) => {
-      if (a === dragged || b === dragged) return;
       const moveA = !a.fixed;
       const moveB = !b.fixed;
       if (!moveA && !moveB) return;
@@ -807,12 +920,10 @@ export function meshRuntime(
       if (moveA) {
         a.fx -= dx * force * 0.35;
         a.fy -= dy * force * 0.35;
-        if (corners) pushCorner(a, b, dx, dy, force * 2.4);
       }
       if (moveB) {
         b.fx += dx * force * 0.35;
         b.fy += dy * force * 0.35;
-        if (corners) pushCorner(b, a, -dx, -dy, force * 2.4);
       }
     };
     let minX = Infinity,
@@ -857,11 +968,11 @@ export function meshRuntime(
         (1 - strength) * s.layout.bridgeSpread * 0.35;
       const force =
         (Math.min(30, Math.max(0, length - rest)) * strength * pull) / length;
-      if (!a.fixed && a !== dragged) {
+      if (!a.fixed) {
         a.fx += (dx * force) / Math.max(1, a.weight);
         a.fy += (dy * force) / Math.max(1, a.weight);
       }
-      if (!b.fixed && b !== dragged) {
+      if (!b.fixed) {
         b.fx -= (dx * force) / Math.max(1, b.weight);
         b.fy -= (dy * force) / Math.max(1, b.weight);
       }
@@ -875,83 +986,40 @@ export function meshRuntime(
     }
   }
 
-  // Deform the facing corners before the hard collision moves either footprint.
-  function flexContacts(
-    s: State,
-    dragged: Body,
-    movedX: number,
-    movedY: number,
-  ) {
-    const spacing = gap(s);
-    const repulsion = Math.min(1, s.layout.repulsion / 180);
-    const reachBeforeContact = repulsion ? 100 : 0;
-    const maxFlex = 48;
-    for (const other of s.bodies) {
-      if (other === dragged) continue;
-      const x = other.x - dragged.x,
-        y = other.y - dragged.y;
-      const px = dragged.rx + other.rx + spacing - Math.abs(x);
-      const py = dragged.ry + other.ry + spacing - Math.abs(y);
-      const separation = Math.hypot(Math.max(0, -px), Math.max(0, -py));
-      if (repulsion ? separation >= reachBeforeContact : px <= 0 || py <= 0)
-        continue;
-      const horizontal = px < py;
-      const sign = Math.sign(horizontal ? x : y) || 1;
-      const travel = sign * (horizontal ? movedX : movedY);
-      if (travel <= 0) continue;
-      const near = 1 - separation / (reachBeforeContact || 1);
-      const pressure =
-        Math.max(0, Math.min(px, py)) * 0.85 + travel * repulsion * near ** 2;
-      const amount = Math.min(maxFlex, pressure, travel * 0.95);
-      const across = horizontal ? s.y : s.x;
-      const along = horizontal ? s.x : s.y;
-      for (const [body, neighbor, direction] of [
-        [dragged, other, -sign],
-        [other, dragged, sign],
-      ] as const) {
-        if (body.fixed || body.members.length < 3) continue;
-        const half = horizontal ? body.rx : body.ry;
-        const crossHalf = horizontal ? body.ry : body.rx;
-        const center = horizontal ? body.x : body.y;
-        const cross = horizontal ? body.y : body.x;
-        const target = horizontal ? neighbor.y : neighbor.x;
-        const projected = Math.max(
-          cross - crossHalf,
-          Math.min(cross + crossHalf, target),
-        );
-        const reach = Math.min(115, Math.max(42, crossHalf * 0.95));
-        for (const i of body.members) {
-          const toward = direction * (center - along[i]);
-          const edge = Math.max(
-            0,
-            Math.min(1, (toward - half * 0.1) / Math.max(8, half * 0.7)),
-          );
-          const lateral = Math.max(
-            0,
-            1 - Math.abs(across[i] - projected) / reach,
-          );
-          const offset = flexOffsets.get(i) ?? {
-            x: 0,
-            y: 0,
-            travel: 0,
-            vx: 0,
-            vy: 0,
-          };
-          const used = offset.travel;
-          const push = Math.min(
-            maxFlex - used,
-            amount * edge * lateral * lateral * (3 - 2 * lateral),
-          );
-          if (push < 0.02) continue;
-          along[i] += direction * push;
-          offset.travel += push;
-          if (horizontal) offset.x += direction * push;
-          else offset.y += direction * push;
-          flexOffsets.set(i, offset);
-          s.dirty = true;
-        }
-        measureBody(s, body);
+  // Sweep direct drags to the first blocker, then slide along its face.
+  function moveStillBody(s: State, body: Body, dx: number, dy: number) {
+    const pad = gap(s);
+    for (let pass = 0; pass < 2; pass++) {
+      let travel = 1;
+      let horizontal = false;
+      for (const other of s.bodies) {
+        if (other === body || !other.members.length) continue;
+        const x = other.x - body.x,
+          y = other.y - body.y;
+        const rx = body.rx + other.rx + pad,
+          ry = body.ry + other.ry + pad;
+        if ((!dx && Math.abs(x) >= rx) || (!dy && Math.abs(y) >= ry)) continue;
+        const tx = dx ? x / dx : 0,
+          ty = dy ? y / dy : 0;
+        const wx = dx ? rx / Math.abs(dx) : Infinity,
+          wy = dy ? ry / Math.abs(dy) : Infinity;
+        const enterX = tx - wx,
+          enterY = ty - wy;
+        const enter = Math.max(enterX, enterY);
+        const exit = Math.min(tx + wx, ty + wy);
+        if (enter >= exit || enter >= travel) continue;
+        if (enter < 0) {
+          if (exit <= 0) continue;
+          const nearX = rx - Math.abs(x) <= ry - Math.abs(y);
+          if ((nearX ? dx * x : dy * y) <= 0) continue;
+          horizontal = nearX;
+        } else horizontal = enterX >= enterY;
+        travel = Math.max(0, enter);
       }
+      moveBody(body, dx * travel, dy * travel);
+      if (travel === 1 || !dx || !dy) break;
+      dx = horizontal ? 0 : dx * (1 - travel);
+      dy = horizontal ? dy * (1 - travel) : 0;
     }
   }
 
@@ -1195,7 +1263,7 @@ export function meshRuntime(
     if (s.bodies.length) {
       separateBodies(s);
       for (let t = 0; t < 72; t++) {
-        if (!frozen) repelBodies(s, 1 - t / 72, false);
+        if (!frozen) repelBodies(s, 1 - t / 72);
         attractBodies(s, 1 - t / 72);
         applyBodyForces(s);
         separateBodies(s);
@@ -1208,7 +1276,6 @@ export function meshRuntime(
     }
     s.dirty = true;
     s.alpha = Math.max(s.alpha, 0.15);
-    pendingDetail ||= overview && s.bodies.length > 0;
   }
 
   // Up to `limit` nodes around the seeds, breadth first, for local repair.
@@ -1236,23 +1303,158 @@ export function meshRuntime(
   let paused = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let placement: Generator<void, void> | null = null;
-  let overview = false;
-  let pendingDetail = false;
-  let dragged: Body | undefined;
   let stillDragging = false;
-  const flexOffsets = new Map<
-    number,
-    { x: number; y: number; travel: number; vx: number; vy: number }
-  >();
-  let lastFlexFrame = 0;
+  let releaseTicks = 0;
+  let interactive = false;
+  let drag: ReturnType<typeof grab> | undefined;
+  let draggedNode = -1;
+  let fullFrame = true;
+  let awaitingPaint = false;
+  let pendingDirectFrame = false;
+
+  function grab(
+    body: Body,
+    grabX: number,
+    grabY: number,
+    x = state.x,
+    y = state.y,
+  ) {
+    const { n, adjStart, adj, group } = state;
+    const offsetX = new Float64Array(n),
+      offsetY = new Float64Array(n);
+    const pull = new Float64Array(n);
+    let nearest = body.members[0],
+      distance = Infinity;
+    for (const i of body.members) {
+      offsetX[i] = x[i] - body.tx;
+      offsetY[i] = y[i] - body.ty;
+      const d = Math.hypot(offsetX[i] - grabX, offsetY[i] - grabY);
+      if (d < distance) {
+        distance = d;
+        nearest = i;
+      }
+    }
+    // Propagate the grip along links, with a soft floor for disconnected members.
+    const queue = [nearest];
+    pull[nearest] = 0.48;
+    for (const i of queue) {
+      for (let k = adjStart[i]; k < adjStart[i + 1]; k++) {
+        const j = adj[k];
+        if (group[j] !== group[i] || pull[j]) continue;
+        pull[j] = Math.max(0.055, pull[i] * 0.55);
+        queue.push(j);
+      }
+    }
+    for (const i of body.members) if (!pull[i]) pull[i] = 0.055;
+    const anchors: number[] = [];
+    for (let i = 0; i < n; i++)
+      if (state.pinned[i] && group[i] >= 0 && group[i] !== group[nearest])
+        anchors.push(i);
+    measureBody(state, body);
+    return {
+      body,
+      anchors,
+      cx: body.x,
+      cy: body.y,
+      extent: Math.max(body.rx, body.ry),
+      x: body.tx,
+      y: body.ty,
+      offsetX,
+      offsetY,
+      pull,
+      released: false,
+    };
+  }
+
+  // Point drags only disturb foreign songs within one short edge of the disc.
+  function wakeSongContacts(s: State, i: number) {
+    const active = s.active!;
+    const reach = s.radius[i] + Math.max(6, Math.min(32, s.layout.nodeSpacing));
+    const x = s.x[i],
+      y = s.y[i];
+    for (let j = 0; j < s.n; j++) {
+      if (s.group[i] >= 0 && s.group[j] === s.group[i]) continue;
+      const dx = s.x[j] - x,
+        dy = s.y[j] - y;
+      const limit = reach + s.radius[j];
+      if (j === i || (!s.pinned[j] && dx * dx + dy * dy <= limit * limit))
+        active[j] = 1;
+      else if (active[j]) {
+        // Publish the last contact position before the song goes back to sleep.
+        active[j] = 0;
+        fullFrame = true;
+      }
+    }
+  }
+
+  // Wake whole communities on approach, and keep them awake through the rebound.
+  function wakeContacts(s: State, x: number, y: number, rx = 0, ry = 0) {
+    const active = s.active!;
+    const reach = gap(s) + 4 * s.layout.nodeSpacing;
+    const left = x - rx - reach;
+    const right = x + rx + reach;
+    const top = y - ry - reach;
+    const bottom = y + ry + reach;
+    for (let i = 0; i < s.n; i++) {
+      if (
+        active[i] ||
+        s.x[i] < left ||
+        s.x[i] > right ||
+        s.y[i] < top ||
+        s.y[i] > bottom
+      )
+        continue;
+      const other = s.bodies[s.group[i]];
+      if (other) for (const j of other.members) active[j] = 1;
+      else active[i] = 1;
+    }
+  }
+
+  function reheat() {
+    interactive = true;
+    state.alphaTarget = 0.3;
+    state.alpha = Math.max(state.alpha, 0.3);
+    wake();
+  }
   let revision = 0;
   // Set after an error, until a new graph arrives.
   let broken = false;
   const released = new Set<number>();
 
   function post(settled: boolean) {
-    const x = state.x.slice();
-    const y = state.y.slice();
+    // Let physics advance without queuing stale worker frames behind a slow paint.
+    if (!settled && limitFrames) {
+      if (awaitingPaint) return;
+      awaitingPaint = true;
+    }
+    pendingDirectFrame = false;
+    // Each patch covers the full active set, even if the page skipped a frame.
+    let indices: Int32Array | undefined;
+    if (
+      !fullFrame &&
+      !settled &&
+      interactive &&
+      !stillDragging &&
+      !frozen &&
+      state.active &&
+      state.n >= 256
+    ) {
+      let count = 0;
+      for (let i = 0; i < state.n; i++) count += state.active[i];
+      if (count < state.n / 2) {
+        indices = new Int32Array(count);
+        let k = 0;
+        for (let i = 0; i < state.n; i++) if (state.active[i]) indices[k++] = i;
+      }
+    }
+    fullFrame = false;
+    const x = indices ? new Float64Array(indices.length) : state.x.slice();
+    const y = indices ? new Float64Array(indices.length) : state.y.slice();
+    if (indices)
+      for (let k = 0; k < indices.length; k++) {
+        x[k] = state.x[indices[k]];
+        y[k] = state.y[indices[k]];
+      }
     const groupX = Float64Array.from(state.bodies, (body) => body.tx);
     const groupY = Float64Array.from(state.bodies, (body) => body.ty);
     if (state.dirty) {
@@ -1262,6 +1464,7 @@ export function meshRuntime(
     scope.postMessage(
       {
         type: "tick",
+        indices,
         x,
         y,
         revision,
@@ -1270,17 +1473,25 @@ export function meshRuntime(
         groupX,
         groupY,
       },
-      [x.buffer, y.buffer, groupX.buffer, groupY.buffer],
+      [
+        x.buffer,
+        y.buffer,
+        groupX.buffer,
+        groupY.buffer,
+        ...(indices ? [indices.buffer] : []),
+      ],
     );
   }
 
   function settle() {
+    draggedNode = -1;
+    interactive = false;
     state.active = null;
     if (released.size) {
       for (const i of released) state.hold[i] = 0;
       released.clear();
-      measureBodies(state);
     }
+    measureBodies(state);
   }
 
   function fail(error: unknown) {
@@ -1322,74 +1533,34 @@ export function meshRuntime(
       post(true);
       return;
     }
-    if (!dragged && flexOffsets.size) {
-      const dt = lastFlexFrame
-        ? Math.min((start - lastFlexFrame) / 1000, 0.05)
-        : 1 / 60;
-      lastFlexFrame = start;
-      // A damped spring lets the compressed edge pass its resting shape once before settling.
-      const damping = 13,
-        frequency = 22;
-      const stiffness = damping ** 2 + frequency ** 2;
-      const decay = Math.exp(-damping * dt);
-      const cosine = Math.cos(frequency * dt);
-      const sine = Math.sin(frequency * dt) / frequency;
-      for (const [i, offset] of flexOffsets) {
-        if (state.bodies[state.group[i]].fixed) {
-          flexOffsets.delete(i);
-          continue;
-        }
-        const { x, y, vx, vy } = offset;
-        offset.x = decay * (x * cosine + (vx + damping * x) * sine);
-        offset.y = decay * (y * cosine + (vy + damping * y) * sine);
-        offset.vx =
-          decay * (vx * cosine - (stiffness * x + damping * vx) * sine);
-        offset.vy =
-          decay * (vy * cosine - (stiffness * y + damping * vy) * sine);
-        if (
-          Math.hypot(offset.x, offset.y) < 0.12 &&
-          Math.hypot(offset.vx, offset.vy) < 2
-        ) {
-          offset.x = offset.y = 0;
-          flexOffsets.delete(i);
-        }
-        state.x[i] += offset.x - x;
-        state.y[i] += offset.y - y;
-        offset.travel = Math.hypot(offset.x, offset.y);
-        state.dirty = true;
-      }
-      measureBodies(state);
-      separateBodies(state);
-      applyBodies(state);
-    }
-    const coarse = (overview || !!dragged) && state.bodies.length > 0;
-    pendingDetail ||= coarse && overview && state.alpha >= ALPHA_MIN;
-    for (let t = 0; t < 12; t++) {
+    // Keep a spring tick visible even on small graphs that fit many ticks per frame.
+    for (let t = 0; t < (interactive ? 1 : 12); t++) {
       if (state.alpha < ALPHA_MIN && state.alphaTarget === 0) break;
-      if (!coarse) {
-        tick(state);
-        measureBodies(
-          state,
-          !state.active &&
-            state.layout.repulsion > 0 &&
-            state.bodies.length > 1,
-        );
+      if (state.active) {
+        if (drag) {
+          const { body } = drag;
+          measureBody(state, body);
+          wakeContacts(state, body.x, body.y, body.rx, body.ry);
+        } else if (draggedNode >= 0) {
+          wakeSongContacts(state, draggedNode);
+        }
       }
-      if (!state.active) {
-        repelBodies(state, state.alpha, !coarse);
-        attractBodies(state, state.alpha);
-        applyBodyForces(state);
+      tick(state);
+      if (drag?.released) {
+        let error = 0;
+        for (const i of drag.body.members) {
+          error +=
+            Math.abs(drag.x + drag.offsetX[i] - state.x[i]) +
+            Math.abs(drag.y + drag.offsetY[i] - state.y[i]);
+        }
+        if (error < drag.body.members.length * 12 || ++releaseTicks >= 8)
+          drag = undefined;
       }
-      separateBodies(state, dragged);
-      if (!coarse) applyBodies(state);
-      state.alpha += (state.alphaTarget - state.alpha) * 0.05;
+      state.alpha +=
+        (state.alphaTarget - state.alpha) * (interactive ? 0.04 : 0.05);
       if (now() - start > chunkMs) break;
     }
-    if (coarse) applyBodies(state);
-    const settled =
-      state.alpha < ALPHA_MIN &&
-      state.alphaTarget === 0 &&
-      (!!dragged || !flexOffsets.size);
+    const settled = state.alpha < ALPHA_MIN && state.alphaTarget === 0;
     if (settled) settle();
     post(settled);
     if (!settled) timer = setTimeout(loop, Math.max(0, 16 - (now() - start)));
@@ -1401,6 +1572,11 @@ export function meshRuntime(
 
   scope.onmessage = ({ data }) => {
     try {
+      if (data.type === "painted") {
+        awaitingPaint = false;
+        if (pendingDirectFrame) post(false);
+        return;
+      }
       receive(data);
     } catch (error) {
       fail(error);
@@ -1411,6 +1587,14 @@ export function meshRuntime(
 
   function receive(data: any) {
     if (broken && !["graph", "pause", "freeze"].includes(data.type)) return;
+    if (
+      (data.revision ?? revision) !== revision ||
+      data.start ||
+      data.type === "graph"
+    ) {
+      fullFrame = true;
+      pendingDirectFrame = false;
+    }
     revision = data.revision ?? revision;
     switch (data.type) {
       case "graph": {
@@ -1435,11 +1619,9 @@ export function meshRuntime(
         s.lback = data.lback;
         s.communities = data.communities;
         groupCount = data.groupNames.length;
-        overview = data.overview;
-        pendingDetail = false;
-        dragged = undefined;
-        stillDragging = false;
-        flexOffsets.clear();
+        draggedNode = -1;
+        drag = undefined;
+        interactive = stillDragging = false;
         prepare(s);
         s.alpha = Math.max(data.keepAlpha ? state.alpha : 0, data.reheat ?? 0);
         state = s;
@@ -1454,41 +1636,25 @@ export function meshRuntime(
           separateBodies(s);
           applyBodies(s);
         }
-        pendingDetail = overview && s.alpha >= ALPHA_MIN;
         if (data.local?.length)
-          state.active = neighbourhood(state, data.local, 64);
+          state.active = neighbourhood(
+            state,
+            data.local,
+            data.preservePositions ? data.local.length : 64,
+          );
         wake();
         break;
       }
       case "layout":
         state.layout = data.layout;
         prepare(state);
-        state.active = null;
+        if (!interactive) state.active = null;
         state.alpha = Math.max(state.alpha, data.reheat);
-        pendingDetail ||= overview && state.bodies.length > 0;
-        if (!frozen) {
-          separateBodies(state, dragged, stillDragging);
-          applyBodies(state);
-        }
         wake();
-        break;
-      case "overview":
-        overview = data.overview;
-        if (overview) pendingDetail ||= state.alpha >= ALPHA_MIN;
-        else if (pendingDetail) {
-          pendingDetail = false;
-          state.alpha = Math.max(state.alpha, 0.3);
-          wake();
-        }
         break;
       case "radius":
         state.radius = data.radius;
         state.dirty = true;
-        measureBodies(state);
-        if (!frozen) {
-          separateBodies(state, dragged, stillDragging);
-          applyBodies(state);
-        }
         wake();
         break;
       case "pins":
@@ -1498,16 +1664,10 @@ export function meshRuntime(
         wake();
         break;
       case "positions":
-        flexOffsets.clear();
         state.x = data.x;
         state.y = data.y;
         state.dirty = true;
         measureBodies(state);
-        if (!frozen) {
-          separateBodies(state);
-          applyBodies(state);
-        }
-        pendingDetail ||= overview && state.bodies.length > 0;
         state.vx.fill(0);
         state.vy.fill(0);
         state.active = data.local?.length
@@ -1520,115 +1680,92 @@ export function meshRuntime(
         const i = data.index;
         const body = state.bodies[state.group[i]];
         if (data.start) {
-          state.active =
-            !body && state.n > 64 ? neighbourhood(state, [i], 48) : null;
+          drag = undefined;
+          if (state.communities) {
+            state.active = new Uint8Array(state.n);
+            for (const j of body?.members ?? [i]) state.active[j] = 1;
+          } else
+            state.active = state.n > 64 ? neighbourhood(state, [i], 48) : null;
           released.delete(i);
-          if (body) {
-            // A direct recording edit interrupts any pending layout motion.
-            state.alpha = state.alphaTarget = 0;
-            pendingDetail = false;
-            flexOffsets.clear();
-          }
         }
+        draggedNode = state.communities ? i : -1;
         state.hold[i] = 1;
-        const oldX = state.x[i],
-          oldY = state.y[i];
-        const before = body && {
-          x: body.x,
-          y: body.y,
-          rx: body.rx,
-          ry: body.ry,
-        };
         state.x[i] = data.x;
         state.y[i] = data.y;
         state.vx[i] = state.vy[i] = 0;
-        if (body && before) {
-          measureBody(state, body);
-          const penetration = (a: typeof before, b: Body) =>
-            Math.max(
-              0,
-              Math.min(
-                a.rx + b.rx + 1 - Math.abs(a.x - b.x),
-                a.ry + b.ry + 1 - Math.abs(a.y - b.y),
-              ),
-            );
-          const overlap = state.bodies.some(
-            (other) =>
-              other !== body &&
-              penetration(body, other) > penetration(before, other) + 1e-6,
-          );
-          if (overlap) {
-            state.x[i] = oldX;
-            state.y[i] = oldY;
-            measureBody(state, body);
-          }
-          state.dirty = true;
-          post(false);
-          break;
-        }
         state.dirty = true;
-        state.alphaTarget = 0.3;
-        state.alpha = Math.max(state.alpha, 0.3);
-        wake();
+        stillDragging = data.still;
+        if (frozen || stillDragging) {
+          fullFrame = pendingDirectFrame = true;
+          post(false);
+        } else reheat();
         break;
       }
       case "drag-group": {
         const body = state.bodies[data.group];
-        if (!body || body.fixed) {
+        if (
+          !body?.members.length ||
+          body.members.some((i) => state.pinned[i])
+        ) {
           wake();
           break;
         }
-        if (!dragged)
-          for (const offset of flexOffsets.values()) offset.vx = offset.vy = 0;
-        dragged = body;
+        if (released.size)
+          for (const i of body.members)
+            if (released.delete(i)) state.hold[i] = 0;
+        draggedNode = -1;
         stillDragging = data.still;
-        const dx = data.x - body.tx,
-          dy = data.y - body.ty;
-        const still = frozen || stillDragging;
-        moveBody(body, dx, dy);
-        if (still) flexOffsets.clear();
-        else {
+        if (frozen || stillDragging) {
+          drag = undefined;
+          measureBodies(state);
+          moveStillBody(state, body, data.x - body.tx, data.y - body.ty);
+          separateBodies(state, body, true);
           applyBodies(state);
-          flexContacts(state, body, dx, dy);
+          state.dirty = true;
+          fullFrame = pendingDirectFrame = true;
+          post(false);
+          break;
         }
-        separateBodies(state, body, still);
-        applyBodies(state);
-        post(false);
-        wake();
+        if (drag?.body !== body || drag.released) {
+          drag = grab(body, data.grabX, data.grabY, data.originX, data.originY);
+          state.active = new Uint8Array(state.n);
+        }
+
+        drag.x = data.x;
+        drag.y = data.y;
+        reheat();
         break;
       }
       case "release-group":
-        lastFlexFrame = 0;
-        dragged = undefined;
-        stillDragging = false;
-        wake();
-        break;
-      case "release": {
-        const body = state.bodies[state.group[data.index]];
-        if (body) {
-          state.hold[data.index] = 0;
-          measureBody(state, body);
-          wake();
-          break;
+        if (drag) {
+          // A quick flick can arrive entirely between two simulation frames.
+          drag.released = true;
+          releaseTicks = 0;
         }
-        released.add(data.index);
+        stillDragging = false;
         state.alphaTarget = 0;
         wake();
         break;
-      }
+      case "release":
+        released.add(data.index);
+        stillDragging = false;
+        state.alphaTarget = 0;
+        wake();
+        break;
       case "rearrange":
-        flexOffsets.clear();
+        draggedNode = -1;
+        drag = undefined;
+        state.alphaTarget = 0;
+        interactive = stillDragging = false;
         placement = rearrange(state);
         state.active = null;
         wake();
         break;
       case "freeze":
         frozen = data.frozen;
-        if (frozen) flexOffsets.clear();
-        if (!frozen && !placement) {
-          state.active = null;
-          separateBodies(state, dragged, stillDragging);
-          applyBodies(state);
+        if (frozen) {
+          drag = undefined;
+          state.alphaTarget = 0;
         }
         wake();
         break;

@@ -1,3 +1,4 @@
+import clipping, { type MultiPolygon, type Ring } from "polygon-clipping";
 import type { CanvasEdge, Point } from "../types.js";
 import type { MeshEngine } from "./engine.js";
 import type { MeshEdgeData } from "./simulation.js";
@@ -8,6 +9,7 @@ export const COMMUNITY_PADDING = 12;
 export type RegionShape = {
   hull: Point[];
   path: Path2D;
+  contours?: MultiPolygon;
   left: number;
   right: number;
   top: number;
@@ -77,9 +79,114 @@ export function regionShape(points: Point[]): RegionShape {
   };
 }
 
+// Sample the same circular offsets as the canvas path only for contacting hulls.
+function outline(shape: RegionShape, padding: number): Ring {
+  const ring: Ring = [];
+  const { hull } = shape;
+  for (let i = 0; i < hull.length; i++) {
+    const p = hull[i],
+      prev = hull[(i + hull.length - 1) % hull.length],
+      next = hull[(i + 1) % hull.length];
+    const start = Math.atan2(prev.x - p.x, p.y - prev.y);
+    const end = Math.atan2(p.x - next.x, next.y - p.y);
+    const span = (end - start + Math.PI * 2) % (Math.PI * 2);
+    const steps = Math.max(1, Math.ceil(span / (Math.PI / 10)));
+    for (let k = 0; k <= steps; k++) {
+      const angle = start + (span * k) / steps;
+      ring.push([
+        p.x + padding * Math.cos(angle),
+        p.y + padding * Math.sin(angle),
+      ]);
+    }
+  }
+  ring.push(ring[0]);
+  return ring;
+}
+
+function pressedShape(shape: RegionShape, contours: MultiPolygon): RegionShape {
+  const path = new Path2D();
+  for (const polygon of contours)
+    for (const ring of polygon) {
+      path.moveTo(...ring[0]);
+      for (let i = 1; i < ring.length; i++) path.lineTo(...ring[i]);
+      path.closePath();
+    }
+  return { ...shape, path, contours };
+}
+
+function ringArea(ring: Ring) {
+  const [x, y] = ring[0];
+  let area = 0;
+  for (let i = 1; i < ring.length; i++) {
+    const [ax, ay] = ring[i - 1],
+      [bx, by] = ring[i];
+    area += (ax - x) * (by - y) - (ay - y) * (bx - x);
+  }
+  return area;
+}
+
+// The smaller footprint makes a rounded indentation in the larger one.
+function pressOutlines(regions: Region[]) {
+  const ordered = regions.slice().sort((a, b) => a.shape.left - b.shape.left);
+  const cuts = new Map<Region, Ring[][]>();
+  const expanded = new Map<Region, Ring>();
+  const clearance = 8;
+  for (let i = 0; i < ordered.length; i++) {
+    const a = ordered[i];
+    for (let k = i + 1; k < ordered.length; k++) {
+      const b = ordered[k];
+      if (b.shape.left > a.shape.right + clearance) break;
+      if (
+        a.shape.bottom + clearance < b.shape.top ||
+        b.shape.bottom + clearance < a.shape.top
+      )
+        continue;
+      const [inner, outer] =
+        a.count < b.count || (a.count === b.count && a.groups[0] < b.groups[0])
+          ? [a, b]
+          : [b, a];
+      let masks = cuts.get(outer);
+      if (!masks) cuts.set(outer, (masks = []));
+      let mask = expanded.get(inner);
+      if (!mask) {
+        mask = outline(inner.shape, COMMUNITY_PADDING + clearance);
+        expanded.set(inner, mask);
+      }
+      masks.push([mask]);
+    }
+  }
+  return regions.map((region) => {
+    const masks = cuts.get(region);
+    if (!masks) return region;
+    const { shape } = region;
+    const ring = outline(shape, COMMUNITY_PADDING);
+    const contours = clipping.difference([ring], ...masks);
+    // Bounding boxes can be close without the rounded outlines touching.
+    if (
+      contours.length === 1 &&
+      contours[0].length === 1 &&
+      Math.abs(ringArea(ring) - ringArea(contours[0][0])) <= 1e-8
+    )
+      return region;
+    return { ...region, shape: pressedShape(shape, contours) };
+  });
+}
+
 export function regionContains(shape: RegionShape, x: number, y: number) {
   if (x < shape.left || x > shape.right || y < shape.top || y > shape.bottom)
     return false;
+  if (shape.contours) {
+    let inside = false;
+    for (const polygon of shape.contours)
+      for (const ring of polygon)
+        for (let i = 1; i < ring.length; i++) {
+          const [ax, ay] = ring[i - 1],
+            [bx, by] = ring[i];
+          if (ay > y !== by > y && x < ax + ((bx - ax) * (y - ay)) / (by - ay))
+            inside = !inside;
+        }
+    return inside;
+  }
   const p = { x, y };
   let inside = true;
   for (let i = 0; i < shape.hull.length; i++) {
@@ -102,6 +209,24 @@ export function regionContains(shape: RegionShape, x: number, y: number) {
 export function regionExit(shape: RegionShape, dx: number, dy: number) {
   const length = Math.hypot(dx, dy);
   if (!length) return 0;
+  if (shape.contours) {
+    let exit: number | undefined;
+    for (const polygon of shape.contours)
+      for (const ring of polygon)
+        for (let i = 1; i < ring.length; i++) {
+          const [ax, ay] = ring[i - 1],
+            [bx, by] = ring[i];
+          const ex = bx - ax,
+            ey = by - ay,
+            det = dx * ey - dy * ex;
+          if (!det) continue;
+          const u = ((ax - shape.x) * dy - (ay - shape.y) * dx) / det;
+          if (u < 0 || u > 1) continue;
+          const t = ((ax - shape.x) * ey - (ay - shape.y) * ex) / det;
+          if (t >= 0 && (exit === undefined || t > exit)) exit = t;
+        }
+    return exit;
+  }
   let t = Infinity;
   for (let i = 0; i < shape.hull.length; i++) {
     const a = shape.hull[i];
@@ -147,6 +272,9 @@ export class CommunityRegions {
   displayed: RegionFrame[] = [];
   private regionGeometry = -1;
   private regions: Region[] = [];
+  private shapes: (Region | undefined)[] = [];
+  private lastX = new Float64Array(0);
+  private lastY = new Float64Array(0);
   private pairs: [number, number][] | null = null;
   private pairZoom = 0;
   private merged = new Map<
@@ -156,6 +284,7 @@ export class CommunityRegions {
 
   invalidate(topology = false) {
     this.regionGeometry = -1;
+    this.shapes = [];
     if (topology) {
       this.links = null;
       this.displayed = [];
@@ -211,12 +340,31 @@ export class CommunityRegions {
       this.regionGeometry = engine.geometry;
       this.merged.clear();
       this.regions = [];
+      if (this.lastX.length !== nodes.length) {
+        this.lastX = new Float64Array(nodes.length);
+        this.lastY = new Float64Array(nodes.length);
+        this.shapes = [];
+      }
       members.forEach((list, g) => {
+        // A local drag doesn't invalidate the hulls of sleeping communities.
+        const cached = this.shapes[g];
+        if (
+          cached &&
+          list.every(
+            (i) =>
+              this.lastX[i] === engine.x[i] && this.lastY[i] === engine.y[i],
+          )
+        ) {
+          this.regions.push(cached);
+          return;
+        }
         const points: Point[] = [];
         let count = 0,
           scored = 0;
         let scores: number[] | undefined;
         for (const i of list) {
+          this.lastX[i] = engine.x[i];
+          this.lastY[i] = engine.y[i];
           if (hidden[i]) continue;
           count++;
           const x = engine.x[i],
@@ -239,15 +387,18 @@ export class CommunityRegions {
           }
         }
         if (!count) return;
-        this.regions.push({
+        const region = {
           groups: [g],
           shape: regionShape(points),
           count,
           x: engine.groupX[g] ?? 0,
           y: engine.groupY[g] ?? 0,
           radar: scores?.map((value) => value / scored),
-        });
+        };
+        this.shapes[g] = region;
+        this.regions.push(region);
       });
+      this.regions = pressOutlines(this.regions);
       this.loose = overview ? new Path2D() : null;
       if (this.loose)
         group.forEach((g, i) => {
@@ -332,7 +483,8 @@ export class CommunityRegions {
     for (const [ga, gb] of this.pairs) {
       const a = byGroup.get(ga),
         b = byGroup.get(gb);
-      if (!a || !b) continue;
+      if (!a || !b || a.region.shape.contours || b.region.shape.contours)
+        continue;
       const ba = box.get(ga)!,
         bb = box.get(gb)!;
       if (near(ba, bb) * zoom > 72) continue;

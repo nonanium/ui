@@ -23,7 +23,6 @@ export type MeshGraphInput = {
   lback: Uint8Array;
   layout: MeshLayout;
   communities: boolean;
-  overview: boolean;
   preservePositions?: boolean;
   reheat?: number;
   keepAlpha?: boolean;
@@ -53,11 +52,21 @@ export class MeshEngine {
   private scope: MeshRuntimeScope | null = null;
   private worker: Worker | null = null;
   private watchdog = 0;
+  private paintFrame = 0;
   private graph: Omit<MeshGraphInput, "ids"> | null = null;
   private frozen = false;
   private paused = false;
-  private suspended = false;
-  private held = new Map<number, boolean>();
+  private held = new Map<number, { released: boolean; still: boolean }>();
+  private groupDrag?: {
+    group: number;
+    x: number;
+    y: number;
+    grabX: number;
+    grabY: number;
+    still: boolean;
+    originX: Float64Array;
+    originY: Float64Array;
+  };
   private revision = 0;
   private request = 0;
   private acknowledged = 0;
@@ -67,7 +76,7 @@ export class MeshEngine {
   constructor() {
     let url: string | undefined;
     try {
-      const source = `(${meshRuntime.toString()})(self, 12, ${COMMUNITY_PADDING})`;
+      const source = `(${meshRuntime.toString()})(self, 12, ${COMMUNITY_PADDING}, true)`;
       url = URL.createObjectURL(
         new Blob([source], { type: "text/javascript" }),
       );
@@ -81,6 +90,23 @@ export class MeshEngine {
           this.watch();
         }
         this.receive(data);
+        if (
+          !this.disposed &&
+          this.worker === worker &&
+          data.type === "tick" &&
+          !data.settled &&
+          !this.paintFrame
+        ) {
+          this.paintFrame = requestAnimationFrame(() => {
+            this.paintFrame = 0;
+            if (this.worker !== worker) return;
+            try {
+              worker.postMessage({ type: "painted" });
+            } catch (error) {
+              this.fail(error);
+            }
+          });
+        }
       };
       worker.onerror = (event) => {
         if (this.worker === worker)
@@ -133,7 +159,7 @@ export class MeshEngine {
     this.runtimeGeometry = -1;
     this.scope = scope;
     if (!this.graph) return;
-    this.send({ type: "pause", paused: this.paused || this.suspended });
+    this.send({ type: "pause", paused: this.paused });
     this.send({ type: "freeze", frozen: this.frozen });
     this.send({
       type: "graph",
@@ -145,16 +171,18 @@ export class MeshEngine {
       groupX: this.groupX,
       groupY: this.groupY,
     });
-    for (const [index, released] of this.held) {
+    for (const [index, { released, still }] of this.held) {
       this.send({
         type: "drag",
         index,
         x: this.x[index],
         y: this.y[index],
         start: true,
+        still,
       });
       if (released) this.send({ type: "release", index });
     }
+    if (this.groupDrag) this.send({ type: "drag-group", ...this.groupDrag });
   }
 
   private receive(data: MeshRuntimeMessage) {
@@ -165,8 +193,25 @@ export class MeshEngine {
       data.revision !== this.revision
     )
       return;
-    this.x = data.x;
-    this.y = data.y;
+    // Keep the latest pointer position while earlier worker frames arrive.
+    for (const [i, held] of this.held) {
+      if (held.released) continue;
+      const k = data.indices ? data.indices.indexOf(i) : i;
+      if (k >= 0) {
+        data.x[k] = this.x[i];
+        data.y[k] = this.y[i];
+      }
+    }
+    if (data.indices) {
+      for (let k = 0; k < data.indices.length; k++) {
+        const i = data.indices[k];
+        this.x[i] = data.x[k];
+        this.y[i] = data.y[k];
+      }
+    } else {
+      this.x = data.x;
+      this.y = data.y;
+    }
     this.groupX = data.groupX;
     this.groupY = data.groupY;
     if (data.geometry !== this.runtimeGeometry) {
@@ -176,7 +221,7 @@ export class MeshEngine {
     this.ready = true;
     this.settled = data.settled;
     if (data.settled)
-      for (const [index, released] of this.held)
+      for (const [index, { released }] of this.held)
         if (released) this.held.delete(index);
     this.onTick(data.settled);
   }
@@ -184,8 +229,7 @@ export class MeshEngine {
   private send(message: Record<string, unknown>) {
     if (this.disposed) return;
     if (message.type === "graph") this.failed = false;
-    if (!this.failed && message.type !== "pause" && message.type !== "overview")
-      this.settled = false;
+    if (!this.failed && message.type !== "pause") this.settled = false;
     const data = { ...message, revision: this.revision };
     if (this.scope) return this.scope.onmessage?.({ data });
     try {
@@ -216,6 +260,7 @@ export class MeshEngine {
     this.runtimeGeometry = -1;
     this.geometry++;
     this.held.clear();
+    this.groupDrag = undefined;
     this.revision++;
     this.ready = !graph.rearrange;
     this.send({
@@ -229,12 +274,6 @@ export class MeshEngine {
   setLayout(layout: MeshLayout, reheat: number) {
     if (this.graph) Object.assign(this.graph, { layout, reheat });
     this.send({ type: "layout", layout, reheat });
-  }
-
-  setOverview(overview: boolean) {
-    if (!this.graph || this.graph.overview === overview) return;
-    this.graph.overview = overview;
-    this.send({ type: "overview", overview });
   }
 
   setRadius(radius: Float64Array) {
@@ -260,28 +299,48 @@ export class MeshEngine {
     this.send({ type: "positions", x, y, local, reheat: 0.3 });
   }
 
-  drag(index: number, x: number, y: number, start = false) {
-    if (!this.graph?.communities || this.graph.group[index] < 0) {
-      this.x[index] = x;
-      this.y[index] = y;
-      this.geometry++;
-    }
-    this.held.set(index, false);
-    this.revision++;
-    this.send({ type: "drag", index, x, y, start });
+  drag(index: number, x: number, y: number, start: boolean, still: boolean) {
+    this.x[index] = x;
+    this.y[index] = y;
+    this.geometry++;
+    this.held.set(index, { released: false, still });
+    if (start) this.revision++;
+    this.send({ type: "drag", index, x, y, start, still });
   }
 
-  dragGroup(group: number, x: number, y: number, still: boolean) {
-    this.revision++;
-    this.send({ type: "drag-group", group, x, y, still });
+  dragGroup(
+    group: number,
+    x: number,
+    y: number,
+    grab: { x: number; y: number },
+    still: boolean,
+    start: boolean,
+  ) {
+    if (start) this.revision++;
+    const target = { group, x, y, grabX: grab.x, grabY: grab.y, still };
+    if (this.worker) {
+      // Restart springs from the original grip, not the already displaced frame.
+      if (start || !this.groupDrag)
+        this.groupDrag = {
+          ...target,
+          originX: this.x.slice(),
+          originY: this.y.slice(),
+        };
+      else Object.assign(this.groupDrag, target);
+    }
+    this.send({ type: "drag-group", ...target });
   }
 
   releaseGroup() {
+    this.groupDrag = undefined;
+    this.revision++;
     this.send({ type: "release-group" });
   }
 
   release(index: number) {
-    this.held.set(index, true);
+    const held = this.held.get(index);
+    if (held) held.released = true;
+    this.revision++;
     this.send({ type: "release", index });
   }
 
@@ -299,18 +358,12 @@ export class MeshEngine {
   pause(paused: boolean) {
     if (this.paused === paused) return;
     this.paused = paused;
-    if (!this.suspended) this.send({ type: "pause", paused });
-  }
-
-  // Holds the layout still, e.g. during a drag with reduced motion; separate from pause.
-  suspend(suspended: boolean) {
-    if (this.suspended === suspended) return;
-    this.suspended = suspended;
-    if (!this.paused) this.send({ type: "pause", paused: suspended });
+    this.send({ type: "pause", paused });
   }
 
   dispose() {
     this.disposed = true;
+    cancelAnimationFrame(this.paintFrame);
     clearTimeout(this.watchdog);
     this.worker?.terminate();
     this.scope?.onmessage?.({ data: { type: "pause", paused: true } });

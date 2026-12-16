@@ -7,7 +7,7 @@ const ARTWORK_RETRY_MS = 60_000;
 
 type Entry = { image?: ImageBitmap; failed?: number; loading?: boolean };
 
-// LRU of square-cropped artwork bitmaps, loaded a few at a time.
+// LRU of disc-shaped artwork bitmaps, loaded a few at a time.
 export class MeshArtwork {
   private entries = new Map<string, Entry>();
   private loading = 0;
@@ -48,14 +48,25 @@ export class MeshArtwork {
       await image.decode();
       const side = Math.min(image.naturalWidth, image.naturalHeight);
       const size = Math.min(side, ARTWORK_SIZE);
-      entry.image = await createImageBitmap(
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext("2d")!;
+      ctx.beginPath();
+      ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(
         image,
         (image.naturalWidth - side) / 2,
         (image.naturalHeight - side) / 2,
         side,
         side,
-        { resizeWidth: size, resizeHeight: size, resizeQuality: "high" },
+        0,
+        0,
+        size,
+        size,
       );
+      entry.image = await createImageBitmap(canvas);
     } catch {
       entry.failed = performance.now();
     }
@@ -81,6 +92,8 @@ export class MeshArtwork {
 // Same colour with alpha zero, for gradients that fade out.
 const transparent = (rgba: string) => rgba.replace(/,[^,]*\)$/, ",0)");
 
+const glows = new Map<string, HTMLCanvasElement>();
+
 // Soft halo in the node's colour behind the dot.
 export function drawGlow(
   ctx: CanvasRenderingContext2D,
@@ -90,13 +103,20 @@ export function drawGlow(
   color: string,
 ) {
   const outer = r * 2.4;
-  const gradient = ctx.createRadialGradient(x, y, r * 0.9, x, y, outer);
-  gradient.addColorStop(0, color);
-  gradient.addColorStop(1, transparent(color));
-  ctx.fillStyle = gradient;
-  ctx.beginPath();
-  ctx.arc(x, y, outer, 0, Math.PI * 2);
-  ctx.fill();
+  let sprite = glows.get(color);
+  if (!sprite) {
+    sprite = document.createElement("canvas");
+    sprite.width = sprite.height = 128;
+    const paint = sprite.getContext("2d")!;
+    const gradient = paint.createRadialGradient(64, 64, 24, 64, 64, 64);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(1, transparent(color));
+    paint.fillStyle = gradient;
+    paint.fillRect(0, 0, 128, 128);
+    if (glows.size >= 64) glows.delete(glows.keys().next().value!);
+    glows.set(color, sprite);
+  }
+  ctx.drawImage(sprite, x - outer, y - outer, outer * 2, outer * 2);
 }
 
 // Radar of 0..1 scores between radius `inner` and `outer`, with a faint frame and spokes.
