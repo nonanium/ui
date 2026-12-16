@@ -53,6 +53,12 @@ export class MeshEngine {
   private worker: Worker | null = null;
   private watchdog = 0;
   private paintFrame = 0;
+  private blend?: {
+    sample: Extract<MeshRuntimeMessage, { type: "tick" }>;
+    start?: number;
+    duration: number;
+  };
+  private lastSample = 0;
   private graph: Omit<MeshGraphInput, "ids"> | null = null;
   private frozen = false;
   private paused = false;
@@ -144,6 +150,7 @@ export class MeshEngine {
 
   private fallback() {
     if (this.disposed || this.scope) return;
+    this.interpolate(Infinity);
     this.worker?.terminate();
     this.worker = null;
     clearTimeout(this.watchdog);
@@ -202,16 +209,23 @@ export class MeshEngine {
         data.y[k] = this.y[i];
       }
     }
-    if (data.indices) {
-      for (let k = 0; k < data.indices.length; k++) {
-        const i = data.indices[k];
-        this.x[i] = data.x[k];
-        this.y[i] = data.y[k];
-      }
-    } else {
-      this.x = data.x;
-      this.y = data.y;
-    }
+    const now = performance.now();
+    const interval = now - this.lastSample;
+    this.lastSample = data.interpolate ? now : 0;
+    this.interpolate(Infinity);
+    if (
+      data.interpolate &&
+      interval > 18 &&
+      interval < 100 &&
+      !this.frozen &&
+      !this.paused
+    ) {
+      // Draw a partial step now and finish on the next paint without extrapolating.
+      this.blend = {
+        sample: data,
+        duration: Math.min(interval / 2, 20),
+      };
+    } else this.applySample(data, 1);
     this.groupX = data.groupX;
     this.groupY = data.groupY;
     if (data.geometry !== this.runtimeGeometry) {
@@ -224,6 +238,44 @@ export class MeshEngine {
       for (const [index, { released }] of this.held)
         if (released) this.held.delete(index);
     this.onTick(data.settled);
+  }
+
+  private applySample(
+    data: Extract<MeshRuntimeMessage, { type: "tick" }>,
+    fraction: number,
+  ) {
+    if (!data.indices && fraction === 1) {
+      this.x = data.x;
+      this.y = data.y;
+      return;
+    }
+    for (let k = 0; k < data.x.length; k++) {
+      const i = data.indices?.[k] ?? k;
+      if (fraction === 1) {
+        this.x[i] = data.x[k];
+        this.y[i] = data.y[k];
+      } else {
+        this.x[i] += (data.x[k] - this.x[i]) * fraction;
+        this.y[i] += (data.y[k] - this.y[i]) * fraction;
+      }
+    }
+  }
+
+  interpolate(now: number) {
+    const blend = this.blend;
+    if (!blend) return false;
+    blend.start ??= now;
+    const fraction =
+      now === Infinity
+        ? 1
+        : Math.min(
+            1,
+            0.65 + (0.35 * Math.max(0, now - blend.start)) / blend.duration,
+          );
+    this.applySample(blend.sample, fraction);
+    this.geometry++;
+    if (fraction === 1) this.blend = undefined;
+    return fraction < 1;
   }
 
   private send(message: Record<string, unknown>) {
@@ -250,6 +302,8 @@ export class MeshEngine {
   }
 
   setGraph({ ids, ...graph }: MeshGraphInput) {
+    this.blend = undefined;
+    this.lastSample = 0;
     this.index = new Map(ids.map((id, i) => [id, i]));
     this.x = graph.x.slice();
     this.y = graph.y.slice();
@@ -290,6 +344,8 @@ export class MeshEngine {
   }
 
   setPositions(x: Float64Array, y: Float64Array, local: number[] | null) {
+    this.blend = undefined;
+    this.lastSample = 0;
     this.x = x.slice();
     this.y = y.slice();
     this.geometry++;
@@ -300,6 +356,7 @@ export class MeshEngine {
   }
 
   drag(index: number, x: number, y: number, start: boolean, still: boolean) {
+    this.interpolate(Infinity);
     this.x[index] = x;
     this.y[index] = y;
     this.geometry++;
@@ -316,7 +373,11 @@ export class MeshEngine {
     still: boolean,
     start: boolean,
   ) {
-    if (start) this.revision++;
+    if (start) {
+      this.interpolate(Infinity);
+      this.lastSample = 0;
+      this.revision++;
+    }
     const target = { group, x, y, grabX: grab.x, grabY: grab.y, still };
     if (this.worker) {
       // Restart springs from the original grip, not the already displaced frame.
@@ -345,12 +406,14 @@ export class MeshEngine {
   }
 
   rearrange() {
+    this.blend = undefined;
     this.ready = false;
     this.revision++;
     this.send({ type: "rearrange" });
   }
 
   freeze(frozen: boolean) {
+    if (frozen) this.interpolate(Infinity);
     this.frozen = frozen;
     this.send({ type: "freeze", frozen });
   }

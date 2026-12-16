@@ -1430,9 +1430,11 @@ export class MeshView {
 
   invalidate() {
     if (!this.frame && !this.paused && !document.hidden)
-      this.frame = requestAnimationFrame(() => {
+      this.frame = requestAnimationFrame((time) => {
         this.frame = 0;
+        const blending = this.engine.interpolate(time);
         this.draw();
+        if (blending) this.invalidate();
       });
   }
 

@@ -6,6 +6,7 @@ export type MeshRuntimeMessage =
   | {
       type: "tick";
       indices?: Int32Array;
+      interpolate?: boolean;
       x: Float64Array;
       y: Float64Array;
       revision: number;
@@ -87,6 +88,7 @@ export function meshRuntime(
   const THETA2 = 0.81;
   const ALPHA_MIN = 0.001;
   const CONTACT_STEP = 12;
+  const RELEASE_TICKS = 36;
   const hash = (value: string) => {
     let h = 0;
     for (let i = 0; i < value.length; i++)
@@ -508,10 +510,12 @@ export function meshRuntime(
   }
 
   // Project facing songs onto a shared, bendable boundary along the contact normal.
-  function pressBorders(s: State) {
+  function pressBorders(s: State, firstPass: boolean) {
     const { x, y, vx, vy, radius, active, pinned, hold } = s;
     const ordered: Body[] = [];
     const moving = new Set<Body>();
+    const corrected = new Set<Body>();
+    let shared = false;
     let left = Infinity,
       right = -Infinity,
       top = Infinity,
@@ -591,20 +595,27 @@ export function meshRuntime(
             }
           }
         }
+        let share = 0.5;
+        if (drag && !drag.released && !a.fixed && !b.fixed) {
+          if (a === drag.body) share = 0.75;
+          if (b === drag.body) share = 0.25;
+        }
+        let pressure = 0;
         for (const body of [a, b]) {
           const sign = body === a ? 1 : -1;
           for (const i of body.members) {
             if (fixed(i)) continue;
             const strip = strips.get(lateral(i))!;
             if (strip.left <= strip.right) continue;
-            const split = (strip.left + strip.right) / 2;
+            const split = strip.right + (strip.left - strip.right) * share;
             const boundary =
               body === a
                 ? Math.min(Math.max(split, strip.fixedLeft), strip.fixedRight)
                 : Math.max(Math.min(split, strip.fixedRight), strip.fixedLeft);
             const depth = sign * (along(i) - boundary) + radius[i] + margin;
             if (depth <= 0) continue;
-            const push = sign * Math.min(depth, CONTACT_STEP);
+            pressure = Math.max(pressure, depth);
+            const push = sign * depth;
             x[i] -= push * nx;
             y[i] -= push * ny;
             const speed = sign * (vx[i] * nx + vy[i] * ny);
@@ -614,8 +625,31 @@ export function meshRuntime(
             }
           }
         }
+        if (pressure > 0) {
+          // Spread a local impact into the neighbouring mass instead of leaving a permanent dent.
+          if (
+            firstPass &&
+            drag &&
+            !drag.released &&
+            (a === drag.body || b === drag.body)
+          ) {
+            const other = a === drag.body ? b : a;
+            const impulse =
+              Math.min(4, pressure * 0.55) * (other === b ? 1 : -1);
+            if (!other.fixed)
+              for (const i of other.members)
+                if (!fixed(i)) {
+                  vx[i] += nx * impulse;
+                  vy[i] += ny * impulse;
+                }
+          }
+          shared ||= corrected.has(a) || corrected.has(b);
+          corrected.add(a);
+          corrected.add(b);
+        }
       }
     }
+    return shared;
   }
 
   // Bound the grip along its travel ray so a jump cannot skip a pinned obstacle.
@@ -679,7 +713,40 @@ export function meshRuntime(
       layout,
     } = s;
     const alpha = s.alpha;
-    const target = drag && limitGrip(s, drag);
+    const grip = s === state ? drag : undefined;
+    const target =
+      grip && (!grip.released || !grip.applied)
+        ? limitGrip(s, grip)
+        : undefined;
+    if (grip && target) {
+      grip.applied = true;
+      const { body, cx, cy, extent } = grip;
+      measureBody(s, body);
+      const dx = target.x - body.tx + cx - body.x,
+        dy = target.y - body.ty + cy - body.y;
+      // Carry long overview drags through empty space; springs handle the last stretch.
+      const slack = Math.min(52, Math.max(18, extent * 0.18));
+      const distance = Math.hypot(dx, dy);
+      if (distance > slack && !body.fixed && releaseTicks === 0) {
+        for (const other of s.bodies) if (other !== body) measureBody(s, other);
+        const travel = 1 - slack / distance;
+        sweepBody(s, body, dx * travel, dy * travel, 8);
+        // Advance the grip into contact in bounded steps; the border solver shares the pressure.
+        const blockedX = dx * travel - body.dx,
+          blockedY = dy * travel - body.dy;
+        const carry = Math.min(
+          1,
+          CONTACT_STEP / (Math.hypot(blockedX, blockedY) || 1),
+        );
+        moveBody(body, blockedX * carry, blockedY * carry);
+        for (const i of body.members) {
+          x[i] += body.dx;
+          y[i] += body.dy;
+        }
+        body.dx = body.dy = 0;
+      }
+      if (active) wakeContacts(s, active, body);
+    }
     const links =
       active && interactive ? activeSprings(s, active) : s.localLinks;
     for (const k of links) {
@@ -728,6 +795,8 @@ export function meshRuntime(
       body.x = cx / body.members.length;
       body.y = cy / body.members.length;
     }
+    const damping = grip ? 0.79 : 0.68;
+    const recovery = grip?.released ? 1 - releaseTicks / RELEASE_TICKS : 1;
     const gravity = 0.035 * layout.gravity * s.gravityScale * alpha;
     for (let i = 0; i < n; i++) {
       if ((active && !active[i]) || pinned[i] || hold[i]) {
@@ -755,24 +824,40 @@ export function meshRuntime(
           vy[i] += (dy * pull) / distance;
         }
       }
-      if (drag && target && body === drag.body) {
-        vx[i] += (target.x + drag.offsetX[i] - x[i]) * drag.pull[i];
-        vy[i] += (target.y + drag.offsetY[i] - y[i]) * drag.pull[i];
+      if (body && grip) {
+        // Recover each outline around its moving centroid, not its original map position.
+        const spring = (grip.released ? 0.14 : 0.05) * recovery;
+        vx[i] += (body.x + grip.restX[i] - x[i]) * spring;
+        vy[i] += (body.y + grip.restY[i] - y[i]) * spring;
       }
-      vx[i] *= 0.68;
-      vy[i] *= 0.68;
+      if (grip && target && body === grip.body) {
+        const pull = grip.pull[i];
+        vx[i] += (target.x + grip.offsetX[i] - x[i]) * pull;
+        vy[i] += (target.y + grip.offsetY[i] - y[i]) * pull;
+      }
+      vx[i] *= damping;
+      vy[i] *= damping;
       if (body && interactive && draggedNode < 0) {
         // Keep both sides of a contact within one projection step.
         const speed = Math.hypot(vx[i], vy[i]);
-        if (speed > CONTACT_STEP) {
-          vx[i] *= CONTACT_STEP / speed;
-          vy[i] *= CONTACT_STEP / speed;
+        // Preserve the grip gradient when a fast pointer saturates every spring.
+        const limit =
+          grip && !grip.released && body === grip.body
+            ? CONTACT_STEP * Math.min(1, 0.3 + 2.2 * grip.pull[i])
+            : CONTACT_STEP;
+        if (speed > limit) {
+          vx[i] *= limit / speed;
+          vy[i] *= limit / speed;
         }
       }
       x[i] += vx[i];
       y[i] += vy[i];
     }
-    if (s.bodies.length > 1 && interactive && draggedNode < 0) pressBorders(s);
+    if (s.bodies.length > 1 && interactive && draggedNode < 0) {
+      // A third community can push a shared edge back into its first contact.
+      for (let pass = 0; pass < 4; pass++)
+        if (!pressBorders(s, pass === 0)) break;
+    }
     s.dirty = true;
   }
 
@@ -917,7 +1002,7 @@ export function meshRuntime(
     for (const body of s.bodies) measureBody(s, body);
   }
 
-  function measureBody(s: State, body: Body) {
+  function measureBody(s: State, body: Body, xs = s.x, ys = s.y) {
     let left = Infinity,
       top = Infinity,
       right = -Infinity,
@@ -925,8 +1010,8 @@ export function meshRuntime(
     body.fixed = false;
     for (const i of body.members) {
       const r = s.radius[i] + outlinePadding;
-      const x = s.x[i],
-        y = s.y[i];
+      const x = xs[i],
+        y = ys[i];
       left = Math.min(left, x - r);
       right = Math.max(right, x + r);
       top = Math.min(top, y - r);
@@ -1047,9 +1132,14 @@ export function meshRuntime(
     }
   }
 
-  // Sweep direct drags to the first blocker, then slide along its face.
-  function moveStillBody(s: State, body: Body, dx: number, dy: number) {
-    const pad = gap(s);
+  // Sweep to the first blocker, then slide along its face.
+  function sweepBody(
+    s: State,
+    body: Body,
+    dx: number,
+    dy: number,
+    pad: number,
+  ) {
     for (let pass = 0; pass < 2; pass++) {
       let travel = 1;
       let horizontal = false;
@@ -1371,7 +1461,16 @@ export function meshRuntime(
   let draggedNode = -1;
   let fullFrame = true;
   let awaitingPaint = false;
-  let pendingDirectFrame = false;
+  let pendingFrame = false;
+
+  function gripAnchors(s: State, body: Body) {
+    const group = s.group[body.members[0]];
+    const anchors: number[] = [];
+    for (let i = 0; i < s.n; i++)
+      if (s.pinned[i] && s.group[i] >= 0 && s.group[i] !== group)
+        anchors.push(i);
+    return anchors;
+  }
 
   function grab(
     body: Body,
@@ -1397,32 +1496,52 @@ export function meshRuntime(
     }
     // Propagate the grip along links, with a soft floor for disconnected members.
     const queue = [nearest];
-    pull[nearest] = 0.48;
+    pull[nearest] = 0.4;
     for (const i of queue) {
       for (let k = adjStart[i]; k < adjStart[i + 1]; k++) {
         const j = adj[k];
         if (group[j] !== group[i] || pull[j]) continue;
-        pull[j] = Math.max(0.055, pull[i] * 0.55);
+        pull[j] = Math.max(0.001, pull[i] * 0.68);
         queue.push(j);
       }
     }
-    for (const i of body.members) if (!pull[i]) pull[i] = 0.055;
-    const anchors: number[] = [];
-    for (let i = 0; i < n; i++)
-      if (state.pinned[i] && group[i] >= 0 && group[i] !== group[nearest])
-        anchors.push(i);
-    measureBody(state, body);
+    measureBody(state, body, x, y);
+    const extent = Math.max(body.rx, body.ry);
+    // Nearby songs follow the grip first, even across sparse or disconnected links.
+    for (const i of body.members) {
+      const d =
+        Math.hypot(offsetX[i] - grabX, offsetY[i] - grabY) /
+        Math.max(extent, 1);
+      pull[i] = 0.036 + pull[i] * 0.55 + 0.15 / (1 + 5 * d * d);
+    }
+    const restX = x.slice(),
+      restY = y.slice();
+    for (const { members } of state.bodies) {
+      let cx = 0,
+        cy = 0;
+      for (const i of members) {
+        cx += x[i];
+        cy += y[i];
+      }
+      for (const i of members) {
+        restX[i] -= cx / members.length;
+        restY[i] -= cy / members.length;
+      }
+    }
     return {
       body,
-      anchors,
+      anchors: gripAnchors(state, body),
       cx: body.x,
       cy: body.y,
-      extent: Math.max(body.rx, body.ry),
+      extent,
       x: body.tx,
       y: body.ty,
       offsetX,
       offsetY,
       pull,
+      restX,
+      restY,
+      applied: false,
       released: false,
     };
   }
@@ -1451,8 +1570,7 @@ export function meshRuntime(
   }
 
   // Wake whole communities on approach, and keep them awake through the rebound.
-  function wakeContacts(s: State, x: number, y: number, rx = 0, ry = 0) {
-    const active = s.active!;
+  function wakeContacts(s: State, active: Uint8Array, { x, y, rx, ry }: Body) {
     const reach = gap(s) + 4 * s.layout.nodeSpacing;
     const left = x - rx - reach;
     const right = x + rx + reach;
@@ -1488,10 +1606,13 @@ export function meshRuntime(
   function post(settled: boolean) {
     // Let physics advance without queuing stale worker frames behind a slow paint.
     if (!settled && limitFrames) {
-      if (awaitingPaint) return;
+      if (awaitingPaint) {
+        if (drag) pendingFrame = true;
+        return;
+      }
       awaitingPaint = true;
     }
-    pendingDirectFrame = false;
+    pendingFrame = false;
     // Each patch covers the full active set, even if the page skipped a frame.
     let indices: Int32Array | undefined;
     if (
@@ -1528,6 +1649,7 @@ export function meshRuntime(
     scope.postMessage(
       {
         type: "tick",
+        interpolate: !!drag && !stillDragging && !frozen && !settled,
         indices,
         x,
         y,
@@ -1603,26 +1725,10 @@ export function meshRuntime(
     // Keep a spring tick visible even on small graphs that fit many ticks per frame.
     for (let t = 0; t < (interactive ? 1 : 12); t++) {
       if (state.alpha < ALPHA_MIN && state.alphaTarget === 0) break;
-      if (state.active) {
-        if (drag) {
-          const { body } = drag;
-          measureBody(state, body);
-          wakeContacts(state, body.x, body.y, body.rx, body.ry);
-        } else if (draggedNode >= 0) {
-          wakeSongContacts(state, draggedNode);
-        }
-      }
+      if (state.active && draggedNode >= 0)
+        wakeSongContacts(state, draggedNode);
       tick(state);
-      if (drag?.released) {
-        let error = 0;
-        for (const i of drag.body.members) {
-          error +=
-            Math.abs(drag.x + drag.offsetX[i] - state.x[i]) +
-            Math.abs(drag.y + drag.offsetY[i] - state.y[i]);
-        }
-        if (error < drag.body.members.length * 12 || ++releaseTicks >= 8)
-          drag = undefined;
-      }
+      if (drag?.released && ++releaseTicks >= RELEASE_TICKS) drag = undefined;
       state.alpha +=
         (state.alphaTarget - state.alpha) * (interactive ? 0.04 : 0.05);
       if (now() - start > chunkMs) break;
@@ -1641,7 +1747,7 @@ export function meshRuntime(
     try {
       if (data.type === "painted") {
         awaitingPaint = false;
-        if (pendingDirectFrame) post(false);
+        if (pendingFrame) post(false);
         return;
       }
       receive(data);
@@ -1660,7 +1766,7 @@ export function meshRuntime(
       data.type === "graph"
     ) {
       fullFrame = true;
-      pendingDirectFrame = false;
+      pendingFrame = false;
     }
     revision = data.revision ?? revision;
     switch (data.type) {
@@ -1726,6 +1832,7 @@ export function meshRuntime(
         break;
       case "pins":
         state.pinned = data.pinned;
+        if (drag) drag.anchors = gripAnchors(state, drag.body);
         measureBodies(state);
         state.alpha = Math.max(state.alpha, 0.3);
         wake();
@@ -1763,7 +1870,7 @@ export function meshRuntime(
         state.dirty = true;
         stillDragging = data.still;
         if (frozen || stillDragging) {
-          fullFrame = pendingDirectFrame = true;
+          fullFrame = pendingFrame = true;
           post(false);
         } else reheat();
         break;
@@ -1785,19 +1892,27 @@ export function meshRuntime(
         if (frozen || stillDragging) {
           drag = undefined;
           measureBodies(state);
-          moveStillBody(state, body, data.x - body.tx, data.y - body.ty);
+          sweepBody(
+            state,
+            body,
+            data.x - body.tx,
+            data.y - body.ty,
+            gap(state),
+          );
           separateBodies(state, body, true);
           applyBodies(state);
           state.dirty = true;
-          fullFrame = pendingDirectFrame = true;
+          fullFrame = pendingFrame = true;
           post(false);
           break;
         }
         if (drag?.body !== body || drag.released) {
+          releaseTicks = 0;
           drag = grab(body, data.grabX, data.grabY, data.originX, data.originY);
           state.active = new Uint8Array(state.n);
         }
 
+        drag.applied = false;
         drag.x = data.x;
         drag.y = data.y;
         reheat();
@@ -1805,7 +1920,7 @@ export function meshRuntime(
       }
       case "release-group":
         if (drag) {
-          // A quick flick can arrive entirely between two simulation frames.
+          // Only a pointer sample that has not been applied gets a final pull.
           drag.released = true;
           releaseTicks = 0;
         }
