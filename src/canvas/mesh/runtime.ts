@@ -64,6 +64,8 @@ export function meshRuntime(
     tether: Int32Array;
     alpha: number;
     alphaTarget: number;
+    // Skeleton nodes stand in for nearby songs, so they only collide with other communities.
+    skeleton?: boolean;
   };
 
   type Body = {
@@ -485,6 +487,8 @@ export function meshRuntime(
               continue;
             const both = !active || active[j];
             if (both && j < i) continue;
+            if (s.skeleton && s.group[i] >= 0 && s.group[i] === s.group[j])
+              continue;
             let dx = x[j] - x[i];
             let dy = y[j] - y[i];
             if (dx === 0 && dy === 0) {
@@ -634,13 +638,20 @@ export function meshRuntime(
             (a === drag.body || b === drag.body)
           ) {
             const other = a === drag.body ? b : a;
-            const impulse =
-              Math.min(4, pressure * 0.55) * (other === b ? 1 : -1);
+            const sign = other === b ? 1 : -1;
+            const impulse = Math.min(4, pressure * 0.55) * sign;
+            // Hit the facing songs hardest; the shape springs carry the push through the rest.
+            let face = Infinity;
+            for (const i of other.members)
+              face = Math.min(face, sign * along(i));
+            const reach = Math.max(40, 0.35 * Math.max(other.rx, other.ry));
             if (!other.fixed)
               for (const i of other.members)
                 if (!fixed(i)) {
-                  vx[i] += nx * impulse;
-                  vy[i] += ny * impulse;
+                  const depth = sign * along(i) - face;
+                  const share = 0.2 + 1.6 * Math.exp(-depth / reach);
+                  vx[i] += nx * impulse * share;
+                  vy[i] += ny * impulse * share;
                 }
           }
           shared ||= corrected.has(a) || corrected.has(b);
@@ -713,7 +724,7 @@ export function meshRuntime(
       layout,
     } = s;
     const alpha = s.alpha;
-    const grip = s === state ? drag : undefined;
+    const grip = s === (skeleton?.s ?? state) ? drag : undefined;
     const target =
       grip && (!grip.released || !grip.applied)
         ? limitGrip(s, grip)
@@ -835,23 +846,33 @@ export function meshRuntime(
         vx[i] += (target.x + grip.offsetX[i] - x[i]) * pull;
         vy[i] += (target.y + grip.offsetY[i] - y[i]) * pull;
       }
-      vx[i] *= damping;
-      vy[i] *= damping;
+      // The grabbed community keeps more momentum so its corners swing and settle.
+      const swing = grip && body === grip.body ? 0.86 : damping;
+      vx[i] *= swing;
+      vy[i] *= swing;
       if (body && interactive && draggedNode < 0) {
         // Keep both sides of a contact within one projection step.
         const speed = Math.hypot(vx[i], vy[i]);
-        // Preserve the grip gradient when a fast pointer saturates every spring.
-        const limit =
-          grip && !grip.released && body === grip.body
-            ? CONTACT_STEP * Math.min(1, 0.3 + 2.2 * grip.pull[i])
-            : CONTACT_STEP;
-        if (speed > limit) {
-          vx[i] *= limit / speed;
-          vy[i] *= limit / speed;
+        if (speed > CONTACT_STEP) {
+          vx[i] *= CONTACT_STEP / speed;
+          vy[i] *= CONTACT_STEP / speed;
         }
       }
       x[i] += vx[i];
       y[i] += vy[i];
+    }
+    if (grip && target && !grip.released) {
+      // Each member trails its grip offset on a leash that lengthens towards the far corners.
+      for (const i of grip.body.members) {
+        if (pinned[i] || hold[i]) continue;
+        const dx = x[i] - target.x - grip.offsetX[i],
+          dy = y[i] - target.y - grip.offsetY[i];
+        const distance = Math.hypot(dx, dy);
+        const excess = Math.min(CONTACT_STEP, distance - grip.leash[i]);
+        if (excess <= 0) continue;
+        x[i] -= (dx / distance) * excess;
+        y[i] -= (dy / distance) * excess;
+      }
     }
     if (s.bodies.length > 1 && interactive && draggedNode < 0) {
       // A third community can push a shared edge back into its first contact.
@@ -1463,6 +1484,261 @@ export function meshRuntime(
   let awaitingPaint = false;
   let pendingFrame = false;
 
+  // Zoomed out, each community runs as a rough skeleton and its other songs follow by skinning.
+  type Skeleton = {
+    s: State;
+    // Full-graph index of each skeleton node.
+    map: Int32Array;
+    // Three skeleton anchors and weights per full-graph node; -1 marks a skeleton node.
+    anchor: Int32Array;
+    weight: Float64Array;
+    restX: Float64Array;
+    restY: Float64Array;
+    anchorX: Float64Array;
+    anchorY: Float64Array;
+  };
+  let wantSkeleton = false;
+  let skeleton: Skeleton | null = null;
+
+  function buildSkeleton(full: State): Skeleton {
+    const { n, x, y } = full;
+    const chosen = new Uint8Array(n);
+    const picks: number[][] = [];
+    for (const body of full.bodies) {
+      const { members } = body;
+      const picked: number[] = [];
+      picks.push(picked);
+      if (!members.length) continue;
+      for (const i of members)
+        if (full.pinned[i] || full.hold[i]) picked.push(i);
+      // Farthest-point sampling reaches the outline first, then fills the interior.
+      const count = Math.min(
+        members.length,
+        6 + Math.floor(Math.sqrt(members.length)),
+        24,
+      );
+      const reach = new Float64Array(members.length).fill(Infinity);
+      let cx = 0,
+        cy = 0;
+      for (const i of members) {
+        cx += x[i];
+        cy += y[i];
+      }
+      cx /= members.length;
+      cy /= members.length;
+      let next = 0;
+      for (let k = 1; k < members.length; k++)
+        if (
+          Math.hypot(x[members[k]] - cx, y[members[k]] - cy) <
+          Math.hypot(x[members[next]] - cx, y[members[next]] - cy)
+        )
+          next = k;
+      if (!picked.length) picked.push(members[next]);
+      const cover = (i: number) => {
+        for (let k = 0; k < members.length; k++)
+          reach[k] = Math.min(
+            reach[k],
+            Math.hypot(x[members[k]] - x[i], y[members[k]] - y[i]),
+          );
+      };
+      picked.forEach(cover);
+      while (picked.length < count) {
+        let far = -1;
+        for (let k = 0; k < members.length; k++)
+          if (reach[k] > 0 && (far < 0 || reach[k] > reach[far])) far = k;
+        if (far < 0) break;
+        picked.push(members[far]);
+        cover(members[far]);
+      }
+      for (const i of picked) chosen[i] = 1;
+    }
+    for (let i = 0; i < n; i++) if (full.group[i] < 0) chosen[i] = 1;
+    const map: number[] = [];
+    const local = new Int32Array(n).fill(-1);
+    for (let i = 0; i < n; i++)
+      if (chosen[i]) {
+        local[i] = map.length;
+        map.push(i);
+      }
+    const m = map.length;
+    const s = createState(m, full.layout);
+    s.communities = true;
+    s.skeleton = true;
+    for (let k = 0; k < m; k++) {
+      const i = map[k];
+      s.x[k] = x[i];
+      s.y[k] = y[i];
+      s.vx[k] = full.vx[i];
+      s.vy[k] = full.vy[i];
+      s.radius[k] = full.radius[i];
+      s.group[k] = full.group[i];
+      s.pinned[k] = full.pinned[i];
+      s.hold[k] = full.hold[i];
+    }
+    // Brace each skeleton node to its nearest neighbours at their current spacing.
+    const ls: number[] = [],
+      lt: number[] = [],
+      rest: number[] = [];
+    const seen = new Set<number>();
+    const brace = (a: number, b: number) => {
+      const key = Math.min(a, b) * m + Math.max(a, b);
+      if (a === b || seen.has(key)) return;
+      seen.add(key);
+      ls.push(a);
+      lt.push(b);
+      rest.push(Math.hypot(s.x[a] - s.x[b], s.y[a] - s.y[b]));
+    };
+    for (const picked of picks) {
+      const nodes = picked.map((i) => local[i]);
+      for (let p = 0; p < nodes.length; p++) {
+        const order = nodes
+          .filter((_, q) => q !== p)
+          .sort(
+            (a, b) =>
+              Math.hypot(s.x[a] - s.x[nodes[p]], s.y[a] - s.y[nodes[p]]) -
+              Math.hypot(s.x[b] - s.x[nodes[p]], s.y[b] - s.y[nodes[p]]),
+          );
+        for (const q of order.slice(0, 3)) brace(nodes[p], q);
+        // A spanning brace keeps every skeleton connected.
+        if (p > 0) {
+          let near = nodes[0];
+          for (let q = 1; q < p; q++)
+            if (
+              Math.hypot(
+                s.x[nodes[q]] - s.x[nodes[p]],
+                s.y[nodes[q]] - s.y[nodes[p]],
+              ) <
+              Math.hypot(s.x[near] - s.x[nodes[p]], s.y[near] - s.y[nodes[p]])
+            )
+              near = nodes[q];
+          brace(nodes[p], near);
+        }
+      }
+    }
+    for (let k = 0; k < full.ls.length; k++) {
+      const a = local[full.ls[k]],
+        b = local[full.lt[k]];
+      if (
+        a >= 0 &&
+        b >= 0 &&
+        (full.group[full.ls[k]] < 0 || full.group[full.lt[k]] < 0)
+      )
+        brace(a, b);
+    }
+    s.ls = Int32Array.from(ls);
+    s.lt = Int32Array.from(lt);
+    s.lsim = new Float64Array(ls.length).fill(1);
+    s.lrank = new Float64Array(ls.length).fill(1);
+    s.lback = new Uint8Array(ls.length);
+    prepare(s);
+    rest.forEach((length, k) => {
+      s.ldist[k] = length;
+      s.lstr[k] = 0.35 * full.layout.springStrength;
+      s.lbias[k] = 0.5;
+    });
+    s.alpha = full.alpha;
+    s.alphaTarget = full.alphaTarget;
+    buildBodies(s);
+    full.bodies.forEach((body, g) => {
+      s.bodies[g].tx = body.tx;
+      s.bodies[g].ty = body.ty;
+    });
+    // Bind every other song to its three nearest skeleton nodes in the same community.
+    const anchor = new Int32Array(n * 3).fill(-1);
+    const weight = new Float64Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      if (local[i] >= 0) continue;
+      const nodes = picks[full.group[i]].map((j) => local[j]);
+      const near = nodes
+        .map((k) => [Math.hypot(s.x[k] - x[i], s.y[k] - y[i]), k])
+        .sort((a, b) => a[0] - b[0])
+        .slice(0, 3);
+      let total = 0;
+      near.forEach(([d], q) => (total += weight[i * 3 + q] = 1 / (d * d + 1)));
+      near.forEach(([, k], q) => {
+        anchor[i * 3 + q] = k;
+        weight[i * 3 + q] /= total;
+      });
+      // Grow the nearest skeleton node over the songs it carries.
+      const [d, k] = near[0];
+      s.radius[k] = Math.max(
+        s.radius[k],
+        Math.min(d * 0.5 + full.radius[i], 1.25 * full.layout.nodeSpacing),
+      );
+    }
+    return {
+      s,
+      map: Int32Array.from(map),
+      anchor,
+      weight,
+      restX: x.slice(),
+      restY: y.slice(),
+      anchorX: s.x.slice(),
+      anchorY: s.y.slice(),
+    };
+  }
+
+  // Write the skeleton back into the full graph.
+  function skin(sk: Skeleton) {
+    const { s, map, anchor, weight } = sk;
+    for (let k = 0; k < s.n; k++) {
+      state.x[map[k]] = s.x[k];
+      state.y[map[k]] = s.y[k];
+    }
+    for (let i = 0; i < state.n; i++) {
+      if (anchor[i * 3] < 0) continue;
+      let dx = 0,
+        dy = 0;
+      for (let q = 0; q < 3; q++) {
+        const k = anchor[i * 3 + q];
+        if (k < 0) break;
+        dx += (s.x[k] - sk.anchorX[k]) * weight[i * 3 + q];
+        dy += (s.y[k] - sk.anchorY[k]) * weight[i * 3 + q];
+      }
+      state.x[i] = sk.restX[i] + dx;
+      state.y[i] = sk.restY[i] + dy;
+    }
+    state.bodies.forEach((body, g) => {
+      body.tx = s.bodies[g].tx;
+      body.ty = s.bodies[g].ty;
+    });
+    state.dirty = true;
+  }
+
+  // Return to full detail; the full graph already holds the skinned positions.
+  function dropSkeleton() {
+    if (!skeleton) return;
+    if (drag && skeleton.s.bodies.includes(drag.body)) drag = undefined;
+    skeleton = null;
+    springMask = undefined;
+    state.vx.fill(0);
+    state.vy.fill(0);
+    measureBodies(state);
+  }
+
+  // The state that physics runs on: the skeleton while zoomed out, otherwise the full graph.
+  function simulation() {
+    if (
+      !wantSkeleton ||
+      frozen ||
+      placement ||
+      draggedNode >= 0 ||
+      // Grips and released holds index the full graph, so finish them there.
+      released.size > 0 ||
+      (drag && !skeleton) ||
+      !state.communities ||
+      !state.bodies.some((body) => body.members.length)
+    ) {
+      dropSkeleton();
+      return state;
+    }
+    if (!skeleton) {
+      state.active = null;
+      skeleton = buildSkeleton(state);
+    }
+    return skeleton.s;
+  }
+
   function gripAnchors(s: State, body: Body) {
     const group = s.group[body.members[0]];
     const anchors: number[] = [];
@@ -1473,16 +1749,18 @@ export function meshRuntime(
   }
 
   function grab(
+    s: State,
     body: Body,
     grabX: number,
     grabY: number,
-    x = state.x,
-    y = state.y,
+    x = s.x,
+    y = s.y,
   ) {
-    const { n, adjStart, adj, group } = state;
+    const { n, adjStart, adj, group } = s;
     const offsetX = new Float64Array(n),
       offsetY = new Float64Array(n);
     const pull = new Float64Array(n);
+    const leash = new Float64Array(n);
     let nearest = body.members[0],
       distance = Infinity;
     for (const i of body.members) {
@@ -1505,7 +1783,7 @@ export function meshRuntime(
         queue.push(j);
       }
     }
-    measureBody(state, body, x, y);
+    measureBody(s, body, x, y);
     const extent = Math.max(body.rx, body.ry);
     // Nearby songs follow the grip first, even across sparse or disconnected links.
     for (const i of body.members) {
@@ -1513,10 +1791,12 @@ export function meshRuntime(
         Math.hypot(offsetX[i] - grabX, offsetY[i] - grabY) /
         Math.max(extent, 1);
       pull[i] = 0.036 + pull[i] * 0.55 + 0.15 / (1 + 5 * d * d);
+      // Far corners may trail further, like loose mass hanging off the grip.
+      leash[i] = Math.max(18, extent * 0.12) + Math.min(1, d) * extent * 0.4;
     }
     const restX = x.slice(),
       restY = y.slice();
-    for (const { members } of state.bodies) {
+    for (const { members } of s.bodies) {
       let cx = 0,
         cy = 0;
       for (const i of members) {
@@ -1530,7 +1810,7 @@ export function meshRuntime(
     }
     return {
       body,
-      anchors: gripAnchors(state, body),
+      anchors: gripAnchors(s, body),
       cx: body.x,
       cy: body.y,
       extent,
@@ -1539,6 +1819,7 @@ export function meshRuntime(
       offsetX,
       offsetY,
       pull,
+      leash,
       restX,
       restY,
       applied: false,
@@ -1676,6 +1957,10 @@ export function meshRuntime(
     draggedNode = -1;
     interactive = false;
     state.active = null;
+    if (skeleton) {
+      skeleton.s.active = null;
+      measureBodies(skeleton.s);
+    }
     if (released.size) {
       for (const i of released) state.hold[i] = 0;
       released.clear();
@@ -1722,17 +2007,22 @@ export function meshRuntime(
       post(true);
       return;
     }
+    // A settled graph has nothing to simulate, so zooming alone never builds a skeleton.
+    const sim =
+      state.alpha < ALPHA_MIN && state.alphaTarget === 0 ? state : simulation();
     // Keep a spring tick visible even on small graphs that fit many ticks per frame.
     for (let t = 0; t < (interactive ? 1 : 12); t++) {
       if (state.alpha < ALPHA_MIN && state.alphaTarget === 0) break;
       if (state.active && draggedNode >= 0)
         wakeSongContacts(state, draggedNode);
-      tick(state);
+      sim.alpha = state.alpha;
+      tick(sim);
       if (drag?.released && ++releaseTicks >= RELEASE_TICKS) drag = undefined;
       state.alpha +=
         (state.alphaTarget - state.alpha) * (interactive ? 0.04 : 0.05);
       if (now() - start > chunkMs) break;
     }
+    if (skeleton) skin(skeleton);
     const settled = state.alpha < ALPHA_MIN && state.alphaTarget === 0;
     if (settled) settle();
     post(settled);
@@ -1759,7 +2049,8 @@ export function meshRuntime(
   };
 
   function receive(data: any) {
-    if (broken && !["graph", "pause", "freeze"].includes(data.type)) return;
+    if (broken && !["graph", "pause", "freeze", "skeleton"].includes(data.type))
+      return;
     if (
       (data.revision ?? revision) !== revision ||
       data.start ||
@@ -1797,6 +2088,7 @@ export function meshRuntime(
         interactive = stillDragging = false;
         prepare(s);
         s.alpha = Math.max(data.keepAlpha ? state.alpha : 0, data.reheat ?? 0);
+        skeleton = null;
         state = s;
         released.clear();
         placement = data.rearrange ? rearrange(s) : null;
@@ -1819,6 +2111,7 @@ export function meshRuntime(
         break;
       }
       case "layout":
+        dropSkeleton();
         state.layout = data.layout;
         prepare(state);
         if (!interactive) state.active = null;
@@ -1826,11 +2119,13 @@ export function meshRuntime(
         wake();
         break;
       case "radius":
+        dropSkeleton();
         state.radius = data.radius;
         state.dirty = true;
         wake();
         break;
       case "pins":
+        dropSkeleton();
         state.pinned = data.pinned;
         if (drag) drag.anchors = gripAnchors(state, drag.body);
         measureBodies(state);
@@ -1838,6 +2133,7 @@ export function meshRuntime(
         wake();
         break;
       case "positions":
+        dropSkeleton();
         state.x = data.x;
         state.y = data.y;
         state.dirty = true;
@@ -1851,6 +2147,7 @@ export function meshRuntime(
         wake();
         break;
       case "drag": {
+        dropSkeleton();
         const i = data.index;
         const body = state.bodies[state.group[i]];
         if (data.start) {
@@ -1890,6 +2187,7 @@ export function meshRuntime(
         draggedNode = -1;
         stillDragging = data.still;
         if (frozen || stillDragging) {
+          dropSkeleton();
           drag = undefined;
           measureBodies(state);
           sweepBody(
@@ -1906,10 +2204,23 @@ export function meshRuntime(
           post(false);
           break;
         }
-        if (drag?.body !== body || drag.released) {
+        const sim = simulation();
+        const held = sim.bodies[data.group];
+        if (drag?.body !== held || drag.released) {
           releaseTicks = 0;
-          drag = grab(body, data.grabX, data.grabY, data.originX, data.originY);
-          state.active = new Uint8Array(state.n);
+          const origin = (values?: Float64Array) =>
+            values && skeleton
+              ? Float64Array.from(skeleton.map, (i) => values[i])
+              : values;
+          drag = grab(
+            sim,
+            held,
+            data.grabX,
+            data.grabY,
+            origin(data.originX),
+            origin(data.originY),
+          );
+          sim.active = new Uint8Array(sim.n);
         }
 
         drag.applied = false;
@@ -1935,6 +2246,7 @@ export function meshRuntime(
         wake();
         break;
       case "rearrange":
+        dropSkeleton();
         draggedNode = -1;
         drag = undefined;
         state.alphaTarget = 0;
@@ -1949,6 +2261,11 @@ export function meshRuntime(
           drag = undefined;
           state.alphaTarget = 0;
         }
+        wake();
+        break;
+      case "skeleton":
+        wantSkeleton = data.on;
+        if (!wantSkeleton) dropSkeleton();
         wake();
         break;
       case "pause":

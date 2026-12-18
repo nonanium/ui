@@ -62,6 +62,7 @@ export class MeshEngine {
   private graph: Omit<MeshGraphInput, "ids"> | null = null;
   private frozen = false;
   private paused = false;
+  private skeleton = false;
   private held = new Map<number, { released: boolean; still: boolean }>();
   private groupDrag?: {
     group: number;
@@ -168,6 +169,7 @@ export class MeshEngine {
     if (!this.graph) return;
     this.send({ type: "pause", paused: this.paused });
     this.send({ type: "freeze", frozen: this.frozen });
+    this.send({ type: "skeleton", on: this.skeleton });
     this.send({
       type: "graph",
       ...this.graph,
@@ -410,6 +412,13 @@ export class MeshEngine {
     this.ready = false;
     this.revision++;
     this.send({ type: "rearrange" });
+  }
+
+  // Zoomed out, simulate each community as a rough skeleton.
+  simplify(skeleton: boolean) {
+    if (skeleton === this.skeleton) return;
+    this.skeleton = skeleton;
+    this.send({ type: "skeleton", on: skeleton });
   }
 
   freeze(frozen: boolean) {

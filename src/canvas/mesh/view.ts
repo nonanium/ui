@@ -1488,6 +1488,7 @@ export class MeshView {
     const { x: vx, y: vy, zoom } = state.viewport;
     this.overview =
       this.overviewAt(zoom) && !(this.drag && "index" in this.drag);
+    engine.simplify(this.overview);
     const far =
       options.communities &&
       this.overview &&
