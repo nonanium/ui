@@ -4,6 +4,7 @@ import { drawGlow, drawRadar, MeshArtwork } from "./art.js";
 import { detectMeshCommunities } from "./communities.js";
 import type { MeshEngine } from "./engine.js";
 import { meshNeighborhoods, meshNeighborhoodLinks } from "./neighborhoods.js";
+import { MeshReveal } from "./reveal.js";
 import {
   COMMUNITY_PADDING,
   CommunityRegions,
@@ -26,6 +27,8 @@ export type MeshNodeData = {
   group?: string;
   // Colour category; defaults to the group.
   category?: string;
+  // A community found elsewhere; used instead of detection when `detectCommunities` is off.
+  community?: string;
   pinned?: boolean;
   // Artwork URL, clipped into the dot when zoomed in.
   image?: string;
@@ -73,6 +76,8 @@ export type MeshViewOptions = {
   communities: boolean;
   // Louvain resolution for detected communities; higher splits into more groups.
   resolution: number;
+  // Off to group communities by each node's `community` instead of detecting them.
+  detectCommunities: boolean;
   colorBy: "category" | "community" | "uniform";
   decorations: MeshDecorations;
   frozen: boolean;
@@ -147,6 +152,22 @@ let motionQuery: MediaQueryList | undefined;
 const reducedMotion = () =>
   typeof matchMedia === "function" &&
   (motionQuery ??= matchMedia("(prefers-reduced-motion: reduce)")).matches;
+
+// Numbers given communities by size, largest first, as detection does; nodes without one get -1.
+function givenCommunities(nodes: readonly MeshNode[]) {
+  const index = new Map<string, number>();
+  const raw = Int32Array.from(nodes, ({ data: { community } }) => {
+    if (community === undefined) return -1;
+    if (!index.has(community)) index.set(community, index.size);
+    return index.get(community)!;
+  });
+  const sizes = new Int32Array(index.size);
+  for (const g of raw) if (g >= 0) sizes[g]++;
+  const order = [...sizes.keys()].sort((a, b) => sizes[b] - sizes[a] || a - b);
+  const rank = new Int32Array(index.size);
+  order.forEach((g, k) => (rank[g] = k));
+  return raw.map((g) => (g < 0 ? -1 : rank[g]));
+}
 
 export function readSavedMesh(key: string): MeshSnapshot | null {
   try {
@@ -252,6 +273,18 @@ export class MeshView {
 
   // Visual state, rebuilt when options or topology change.
   private hidden = new Uint8Array(0);
+  // Freshly placed nodes pop in; until they are all out, drawing and hit tests use its veil.
+  private reveal = new MeshReveal();
+  private built: {
+    nodes: readonly MeshNode[];
+    edges: readonly MeshEdge[];
+    communities: boolean;
+    resolution: number;
+    detect: boolean;
+  } | null = null;
+  // Set while the view moves the camera to follow a reveal; any other move is the user's.
+  private steering = false;
+  private steered = false;
   private radius = new Float64Array(0);
   private degree = new Float64Array(0);
   private matched: Uint8Array | null = null;
@@ -369,6 +402,7 @@ export class MeshView {
           this.documentChanged(next.nodes, next.edges);
         if (next.size !== before.size) this.follow(false);
         if (next.viewport !== before.viewport) {
+          if (this.reveal.active && !this.steering) this.fitted = true;
           this.lastViewport = performance.now();
           clearTimeout(this.busyTimer);
           this.busyTimer = window.setTimeout(() => {
@@ -448,7 +482,9 @@ export class MeshView {
     const pending = snapshot !== "loading" ? this.pending : null;
     const regroup =
       old.communities !== options.communities ||
-      (options.communities && old.resolution !== options.resolution);
+      (options.communities &&
+        (old.resolution !== options.resolution ||
+          old.detectCommunities !== options.detectCommunities));
     if (restore || pending || (regroup && !this.pending)) {
       this.endDrag();
       this.pending = null;
@@ -532,6 +568,25 @@ export class MeshView {
     return ready && !this.pending && x.length === this.nodes.length;
   }
 
+  // Streamed groups draw before placement finishes.
+  private drawable() {
+    const { x, ready, placing } = this.engine;
+    return (
+      (ready || placing) && !this.pending && x.length === this.nodes.length
+    );
+  }
+
+  private get veil() {
+    return this.reveal.active ? this.reveal.veil : this.hidden;
+  }
+
+  // Regions and neighbourhood links follow the veil.
+  private veilChanged() {
+    this.communities.invalidate(true);
+    this.neighborhoodLinks = null;
+    this.bundleGeometry = -1;
+  }
+
   snapshot(): MeshSnapshot | null {
     if (!this.placed()) return null;
     return {
@@ -588,32 +643,51 @@ export class MeshView {
   // ---- Topology ----
 
   private build(nodes: readonly MeshNode[], edges: readonly MeshEdge[]) {
+    // Placing a document built while its snapshot loaded reuses the communities found then.
+    const { communities, resolution, detectCommunities } = this.options;
+    const built = this.built;
+    if (
+      built?.nodes === nodes &&
+      built.edges === edges &&
+      built.communities === communities &&
+      built.resolution === resolution &&
+      built.detect === detectCommunities
+    )
+      return void this.derive();
+    this.built = {
+      nodes,
+      edges,
+      communities,
+      resolution,
+      detect: detectCommunities,
+    };
     const index = new Map(nodes.map((n, i) => [n.id, i]));
     this.indexEdges(index, edges);
-    if (this.options.communities) {
+    if (communities) {
       // Groups similar nodes by the links between them, as Gamma's community detection does.
-      const links = edges.flatMap((e, k) =>
-        this.es[k] < 0 || this.et[k] < 0 || e.data?.learned
-          ? []
-          : [
-              {
-                source: this.es[k],
-                target: this.et[k],
-                weight: meshRanking(e.data),
-              },
-            ],
-      );
-      this.group = detectMeshCommunities(
-        nodes.length,
-        links,
-        this.options.resolution,
-      );
+      const group = detectCommunities
+        ? detectMeshCommunities(
+            nodes.length,
+            edges.flatMap((e, k) =>
+              this.es[k] < 0 || this.et[k] < 0 || e.data?.learned
+                ? []
+                : [
+                    {
+                      source: this.es[k],
+                      target: this.et[k],
+                      weight: meshRanking(e.data),
+                    },
+                  ],
+            ),
+            resolution,
+          )
+        : givenCommunities(nodes);
       // Lone nodes stay ungrouped, so community placement only handles real groups.
       const sizes = new Int32Array(nodes.length + 1);
-      for (const g of this.group) sizes[g]++;
+      for (const g of group) if (g >= 0) sizes[g]++;
       let count = 0;
       while (count < sizes.length && sizes[count] > 1) count++;
-      this.group = this.group.map((g) => (g < count ? g : -1));
+      this.group = group.map((g) => (g >= 0 && g < count ? g : -1));
       this.groupNames = Array.from(
         { length: count },
         (_, g) => `community:${g}`,
@@ -802,6 +876,10 @@ export class MeshView {
     const fresh = previous.size === 0;
     const scatter =
       !saved && n > 0 && (fresh || !engine.ready) && placed.every((p) => !p);
+    if (!scatter && this.reveal.active) {
+      this.reveal.stop();
+      this.veilChanged();
+    }
     if (restore && saved?.viewport) {
       this.store.setViewport(saved.viewport);
       this.fitted = true;
@@ -890,7 +968,9 @@ export class MeshView {
       nodes.length !== before.length ||
       nodes.some(
         (n, i) =>
-          n.id !== before[i].id || n.data.group !== before[i].data.group,
+          n.id !== before[i].id ||
+          n.data.group !== before[i].data.group ||
+          n.data.community !== before[i].data.community,
       );
     const oldEdges = this.edges;
     this.edges = edges;
@@ -1055,6 +1135,7 @@ export class MeshView {
   private tick(settled: boolean) {
     this.invalidate();
     if (this.pending) return;
+    this.trackReveal();
     this.follow(false);
     if (settled) {
       this.flush();
@@ -1069,6 +1150,61 @@ export class MeshView {
         () => this.flush(),
         Math.max(0, SYNC_MS - (performance.now() - this.lastSync)),
       );
+  }
+
+  // Pops nodes as the layout places them, keeping the growing map in view until the user moves it.
+  private trackReveal() {
+    const { engine, reveal } = this;
+    const now = performance.now();
+    if (engine.placement !== reveal.placement) {
+      if (engine.ready && !engine.revealed.length) return;
+      reveal.start(engine.placement, this.nodes.length, now, reducedMotion());
+      this.steered = false;
+    }
+    if (!reveal.active) return;
+    reveal.add(engine.revealed, now);
+    if (engine.ready) reveal.finish(now);
+    if (this.fitted || this.drag) return;
+    const { width, height } = this.store.getState().size;
+    let left = Infinity,
+      top = Infinity,
+      right = -Infinity,
+      bottom = -Infinity;
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (!reveal.placed(i) || this.hidden[i]) continue;
+      const r = this.radius[i];
+      left = Math.min(left, engine.x[i] - r);
+      right = Math.max(right, engine.x[i] + r);
+      top = Math.min(top, engine.y[i] - r);
+      bottom = Math.max(bottom, engine.y[i] + r);
+    }
+    if (left === Infinity || !width || !height) return;
+    const padding = 48;
+    const zoom = this.store.clampZoom(
+      Math.min(
+        1,
+        (width - padding * 2) / Math.max(1, right - left),
+        (height - padding * 2) / Math.max(1, bottom - top),
+      ),
+    );
+    const current = this.store.getState().viewport;
+    // Ease towards the fit so the camera pulls back smoothly as groups arrive.
+    const k = this.steered && !reducedMotion() ? 0.25 : 1;
+    const nextZoom = current.zoom * (zoom / current.zoom) ** k;
+    const cx = (left + right) / 2,
+      cy = (top + bottom) / 2;
+    const centreX = (width / 2 - current.x) / current.zoom;
+    const centreY = (height / 2 - current.y) / current.zoom;
+    const px = centreX + (cx - centreX) * k,
+      py = centreY + (cy - centreY) * k;
+    this.steering = true;
+    this.store.setViewport({
+      zoom: nextZoom,
+      x: width / 2 - px * nextZoom,
+      y: height / 2 - py * nextZoom,
+    });
+    this.steering = false;
+    this.steered = true;
   }
 
   private setPaused(offscreen: boolean) {
@@ -1119,7 +1255,7 @@ export class MeshView {
     let bestDistance = Infinity;
     for (let k = 0; k < this.drawnCount; k++) {
       const i = this.drawn[k];
-      if (this.hidden[i]) continue;
+      if (this.veil[i]) continue;
       const dx = x[i] * zoom + vx - point.x;
       const dy = y[i] * zoom + vy - point.y;
       const reach = Math.max(this.radius[i] * zoom, 2) + 4;
@@ -1136,7 +1272,7 @@ export class MeshView {
     const { x: vx, y: vy, zoom } = this.store.getState().viewport;
     const { x, y } = this.engine;
     for (const k of this.drawnEdges) {
-      if (this.hidden[this.es[k]] || this.hidden[this.et[k]]) continue;
+      if (this.veil[this.es[k]] || this.veil[this.et[k]]) continue;
       const ax = x[this.es[k]] * zoom + vx;
       const ay = y[this.es[k]] * zoom + vy;
       const bx = x[this.et[k]] * zoom + vx;
@@ -1483,7 +1619,10 @@ export class MeshView {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const { x, y } = engine;
     const n = nodes.length;
-    if (!this.placed() || !width || !height) return;
+    if (!this.drawable() || !width || !height) return;
+    const now = performance.now();
+    if (this.reveal.update(now, this.hidden)) this.veilChanged();
+    if (this.reveal.active) this.invalidate();
 
     const { x: vx, y: vy, zoom } = state.viewport;
     this.overview =
@@ -1536,8 +1675,8 @@ export class MeshView {
         ? (this.neighborhoodLinks ??= meshNeighborhoodLinks(
             topology,
             (k) =>
-              !this.hidden[this.es[k]] &&
-              !this.hidden[this.et[k]] &&
+              !this.veil[this.es[k]] &&
+              !this.veil[this.et[k]] &&
               edges[k].data?.shown !== false,
           ))
         : null;
@@ -1597,7 +1736,7 @@ export class MeshView {
     if (this.drawn.length < n) this.drawn = new Int32Array(n);
     this.drawnCount = 0;
     for (let i = 0; i < n; i++)
-      if (!this.hidden[i] && inView(i)) this.drawn[this.drawnCount++] = i;
+      if (!this.veil[i] && inView(i)) this.drawn[this.drawnCount++] = i;
 
     // Edges, batched by colour, width and dimming.
     const { edgeBatches, edgeOrder } = this;
@@ -1610,8 +1749,8 @@ export class MeshView {
       if (
         a < 0 ||
         b < 0 ||
-        this.hidden[a] ||
-        this.hidden[b] ||
+        this.veil[a] ||
+        this.veil[b] ||
         edges[k].data?.shown === false
       )
         continue;
@@ -1727,7 +1866,13 @@ export class MeshView {
       ctx.globalAlpha = dim ? 0.3 : 1;
       ctx.beginPath();
       for (const i of list)
-        dot(ctx, x[i], y[i], Math.max(this.radius[i], minRadius), zoom);
+        dot(
+          ctx,
+          x[i],
+          y[i],
+          Math.max(this.radius[i], minRadius) * this.reveal.scale(i, now),
+          zoom,
+        );
       ctx.fill();
     }
     ctx.globalAlpha = 1;
@@ -1980,7 +2125,7 @@ export class MeshView {
   }
 
   private regionInput() {
-    const { nodes, edges, group, hidden, radius, es, et, members } = this;
+    const { nodes, edges, group, veil: hidden, radius, es, et, members } = this;
     return { nodes, edges, group, hidden, radius, es, et, members };
   }
 
@@ -2063,7 +2208,7 @@ export class MeshView {
           y = 0,
           count = 0;
         for (const i of list) {
-          if (this.hidden[i]) continue;
+          if (this.veil[i]) continue;
           x += engine.x[i];
           y += engine.y[i];
           count++;

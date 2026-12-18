@@ -14,6 +14,10 @@ export type MeshRuntimeMessage =
       geometry: number;
       groupX: Float64Array;
       groupY: Float64Array;
+      // True while a rearrange is still streaming groups in.
+      placing: boolean;
+      // Nodes placed since the last frame, in the order they should appear.
+      revealed?: Int32Array;
     }
   | { type: "ack"; request: number }
   | { type: "error"; message: string };
@@ -392,16 +396,15 @@ export function meshRuntime(
   }
 
   function charge(s: State, i: number, strength: number) {
-    const { x, y, vx, vy } = s;
+    const { x, y, vx, vy, communities } = s;
     // Fade distant communities out so a long drag doesn't scatter the entire map.
     const range = gap(s) + 4 * s.layout.nodeSpacing;
-    const cross = (group: number, d2: number) => {
-      if (!s.communities || group === s.group[i]) return 1;
-      const falloff = Math.max(0, 1 - d2 / (range * range));
-      return (group === -2 ? 1.25 : 1.75) * falloff * falloff;
-    };
+    const inverseRange2 = 1 / (range * range);
+    const own = s.group[i];
     const xi = x[i];
     const yi = y[i];
+    let fx = 0;
+    let fy = 0;
     let top = 0;
     stack[top++] = 0;
     while (top > 0) {
@@ -411,12 +414,24 @@ export function meshRuntime(
       const dy = qcy[q] - yi;
       let l = dx * dx + dy * dy;
       const w = qsize[q];
+      const group = qgroup[q];
+      if (communities && group !== own && group !== -2) {
+        // A cell holding only another community beyond the falloff exerts nothing.
+        const ox = Math.max(qx0[q] - xi, 0, xi - qx0[q] - w);
+        const oy = Math.max(qy0[q] - yi, 0, yi - qy0[q] - w);
+        if ((ox * ox + oy * oy) * inverseRange2 >= 1) continue;
+      }
       if (qtype[q] === 2) {
         if (w * w < THETA2 * l) {
           if (l < 1) l = Math.sqrt(l);
-          const f = (strength * qmass[q] * cross(qgroup[q], l)) / l;
-          vx[i] += dx * f;
-          vy[i] += dy * f;
+          let f = (strength * qmass[q]) / l;
+          if (communities && group !== own) {
+            const falloff = 1 - l * inverseRange2;
+            if (falloff <= 0) continue;
+            f *= (group === -2 ? 1.25 : 1.75) * falloff * falloff;
+          }
+          fx += dx * f;
+          fy += dy * f;
         } else {
           for (let k = 0; k < 4; k++) {
             const c = qchild[q * 4 + k];
@@ -435,11 +450,19 @@ export function meshRuntime(
         }
         let d = ex * ex + ey * ey;
         if (d < 1) d = Math.sqrt(d);
-        const f = (strength * cross(s.group[j], d)) / d;
-        vx[i] += ex * f;
-        vy[i] += ey * f;
+        let f = strength / d;
+        const group = s.group[j];
+        if (communities && group !== own) {
+          const falloff = 1 - d * inverseRange2;
+          if (falloff <= 0) continue;
+          f *= 1.75 * falloff * falloff;
+        }
+        fx += ex * f;
+        fy += ey * f;
       }
     }
+    vx[i] += fx;
+    vy[i] += fy;
   }
 
   // Spatial hash so collision only checks neighbouring cells.
@@ -888,6 +911,8 @@ export function meshRuntime(
     affinity: Map<number, number>,
     groups: number,
     layout: MeshLayout,
+    start?: { cx: Float64Array; cy: Float64Array },
+    decay = 0.035,
   ) {
     const cx = new Float64Array(groups);
     const cy = new Float64Array(groups);
@@ -900,11 +925,12 @@ export function meshRuntime(
         layout.nodeSpacing,
       );
       const spiral = layout.nodeSpacing * Math.sqrt(g + 0.5) * 3;
-      cx[g] = Math.cos(g * GOLDEN) * spiral;
-      cy[g] = Math.sin(g * GOLDEN) * spiral;
+      cx[g] = start ? start.cx[g] : Math.cos(g * GOLDEN) * spiral;
+      cy[g] = start ? start.cy[g] : Math.sin(g * GOLDEN) * spiral;
     }
     const occupied = [...members.keys()].filter((g) => members[g]);
-    let alpha = 1;
+    // A warm start only corrects the estimated sizes.
+    let alpha = start ? 0.3 : 1;
     for (let t = 0; t < 240 && alpha >= ALPHA_MIN; t++) {
       for (const [k, value] of affinity) {
         const a = Math.floor(k / groups);
@@ -948,7 +974,7 @@ export function meshRuntime(
         cx[g] += cvx[g];
         cy[g] += cvy[g];
       }
-      alpha -= alpha * 0.035;
+      alpha -= alpha * decay;
       yield;
     }
     return { cx, cy };
@@ -1276,8 +1302,137 @@ export function meshRuntime(
     return { groupOf, groups: ids.size };
   }
 
-  // Deterministic golden-angle scatter, or for large graphs each group solved alone, then assembled.
-  function* rearrange(s: State) {
+  // A group laid out on its own, as plain arrays so a helper worker can solve it as well.
+  type PartJob = {
+    layout: MeshLayout;
+    communities: boolean;
+    x: Float64Array;
+    y: Float64Array;
+    radius: Float64Array;
+    neighborhood: Int32Array;
+    districts: number[][];
+    ls: Int32Array;
+    lt: Int32Array;
+    lsim: Float64Array;
+    lrank: Float64Array;
+    lback: Uint8Array;
+    priority: Uint8Array;
+  };
+
+  function* solvePart(job: PartJob): Generator<void, PartJob> {
+    const part = createState(job.x.length, job.layout);
+    Object.assign(part, {
+      communities: job.communities,
+      gravityScale: 0.05 / 0.035,
+      x: job.x,
+      y: job.y,
+      radius: job.radius,
+      neighborhood: job.neighborhood,
+      districts: job.districts.map((members) => ({ members, x: 0, y: 0 })),
+      ls: job.ls,
+      lt: job.lt,
+      lsim: job.lsim,
+      lrank: job.lrank,
+      lback: job.lback,
+      priority: job.priority,
+    });
+    prepare(part);
+    part.alpha = 1;
+    let start = now();
+    for (
+      let t = 0;
+      (!job.communities || t < 100) && part.alpha >= ALPHA_MIN;
+      t++
+    ) {
+      tick(part);
+      part.alpha *= 0.95;
+      if (now() - start >= 4) {
+        yield;
+        start = now();
+      }
+    }
+    return job;
+  }
+
+  type Helper = { port: MessagePort; busy: number };
+  const HELPER_TIMEOUT_MS = 5000;
+  // Enough queued groups that a helper keeps working while this worker is busy between messages.
+  const HELPER_QUEUE = 4;
+  let helpers: Helper[] = [];
+  let placements = 0;
+  // Groups helpers have finished for a placement, with no positions when they failed.
+  const solved = new Map<
+    number,
+    { epoch: number; x?: Float64Array; y?: Float64Array }
+  >();
+
+  // Placement yields to stay responsive; yielding true shows the current positions and waits a frame.
+  // "idle" waits briefly for helpers without spinning.
+  type Placement = Generator<boolean | "idle" | void, void>;
+  const GLIDE_FRAMES = 10;
+  let revealQueue: number[] = [];
+
+  // Queues `list` to appear nearest its centre first; `local` indexes each one's position in `xs` and `ys`.
+  function reveal(
+    xs: ArrayLike<number>,
+    ys: ArrayLike<number>,
+    list: number[],
+    local = list,
+  ) {
+    const order = list.map((_, k) => k);
+    let cx = 0,
+      cy = 0;
+    for (const k of order) {
+      cx += xs[local[k]];
+      cy += ys[local[k]];
+    }
+    cx /= list.length || 1;
+    cy /= list.length || 1;
+    const distance = Float64Array.from(order, (k) =>
+      Math.hypot(xs[local[k]] - cx, ys[local[k]] - cy),
+    );
+    order.sort((a, b) => distance[a] - distance[b]);
+    for (const k of order) revealQueue.push(list[k]);
+  }
+
+  // Group centres: a spiral for communities, otherwise islands pulled together by their connectors.
+  function* placeCentres(
+    s: State,
+    extent: Float64Array,
+    occupied: Float64Array,
+    groupOf: Int32Array,
+    groups: number,
+    start?: { cx: Float64Array; cy: Float64Array },
+  ) {
+    if (!s.bodies.length)
+      return yield* layoutCentres(
+        occupied,
+        groupAffinity(s, groupOf, groups, occupied),
+        groups,
+        s.layout,
+        start,
+        // A rough first pass shows groups sooner; the warm pass after solving refines it.
+        start ? 0.035 : 0.15,
+      );
+    const cx = new Float64Array(groups);
+    const cy = new Float64Array(groups);
+    const spacing = Math.sqrt(
+      extent
+        .subarray(0, groupCount)
+        .reduce((sum, r) => sum + (r + gap(s) / 2) ** 2, 0) /
+        Math.max(1, groupCount),
+    );
+    for (let g = 0; g < groupCount; g++) {
+      const d = spacing * 1.75 * Math.sqrt(g + 0.5);
+      cx[g] = Math.cos(g * GOLDEN) * d;
+      cy[g] = Math.sin(g * GOLDEN) * d;
+    }
+    return { cx, cy };
+  }
+
+  // Deterministic golden-angle scatter, or for large graphs each group solved alone and shown at
+  // an estimated centre straight away; once every size is known, the groups glide into place.
+  function* rearrange(s: State): Placement {
     s.vx.fill(0);
     s.vy.fill(0);
     if (!s.bodies.length && s.n < 1000) {
@@ -1292,6 +1447,11 @@ export function meshRuntime(
         s.x[i] = Math.cos(angle) * distance;
         s.y[i] = Math.sin(angle) * distance;
       }
+      reveal(
+        s.x,
+        s.y,
+        Array.from({ length: s.n }, (_, i) => i),
+      );
       s.dirty = true;
       s.alpha = Math.max(s.alpha, 0.6);
       return;
@@ -1305,135 +1465,188 @@ export function meshRuntime(
       const g = groupOf[s.ls[k]];
       if (g === groupOf[s.lt[k]]) linksByGroup[g].push(k);
     }
-    const extent = new Float64Array(groups);
-    const parts: { list: number[]; x: Float64Array; y: Float64Array }[] = [];
-    let partStart = now();
-    for (let g = 0; g < groups; g++) {
+    const spacing = s.layout.nodeSpacing;
+    // A solved group spans about one node spacing per square root of its size.
+    const extent = Float64Array.from(lists, (list) =>
+      list.length > 1 ? spacing * Math.sqrt(list.length) : 0,
+    );
+    const occupied = () =>
+      Float64Array.from(extent, (r, g) =>
+        lists[g].length > 1 ? Math.max(1, (r / spacing) ** 2) : 0,
+      );
+    const estimate = yield* placeCentres(
+      s,
+      extent,
+      occupied(),
+      groupOf,
+      groups,
+    );
+    const order = [...lists.keys()]
+      .filter((g) => lists[g].length > 1)
+      .sort(
+        (a, b) =>
+          Math.hypot(estimate.cx[a], estimate.cy[a]) -
+          Math.hypot(estimate.cx[b], estimate.cy[b]),
+      );
+    const parts: { x: Float64Array; y: Float64Array }[] = [];
+    const job = (g: number): PartJob => {
       const list = lists[g];
-      if (list.length < 2) {
-        parts.push({
-          list,
-          x: new Float64Array(list.length),
-          y: new Float64Array(list.length),
-        });
-        continue;
-      }
       const local = new Map(list.map((id, k) => [id, k]));
-      const part = createState(list.length, s.layout);
-      part.communities = s.communities;
-      part.gravityScale = 0.05 / 0.035;
       const links = linksByGroup[g];
-      part.ls = Int32Array.from(links, (k) => local.get(s.ls[k])!);
-      part.lt = Int32Array.from(links, (k) => local.get(s.lt[k])!);
-      part.lsim = Float64Array.from(links, (k) => s.lsim[k]);
-      part.lrank = Float64Array.from(links, (k) => s.lrank[k]);
-      part.lback = Uint8Array.from(links, (k) => s.lback[k]);
-      if (s.priority.length)
-        part.priority = Uint8Array.from(links, (k) => s.priority[k]);
-      const districts = new Map<number, number>();
+      const n = list.length;
+      const x = new Float64Array(n);
+      const y = new Float64Array(n);
+      const neighborhood = new Int32Array(n).fill(-1);
+      const districts: number[][] = [];
+      const ids = new Map<number, number>();
       const seedCounts: number[] = [];
       let seedScale = 0;
       list.forEach((id, k) => {
         const global = s.neighborhood[id];
         if (global < 0) return;
-        let local = districts.get(global);
-        if (local === undefined) {
-          districts.set(global, (local = districts.size));
-          part.districts.push({ members: [], x: 0, y: 0 });
+        let district = ids.get(global);
+        if (district === undefined) {
+          ids.set(global, (district = ids.size));
+          districts.push([]);
           seedCounts.push(0);
           seedScale += Math.sqrt(s.districts[global].members.length);
         }
-        part.neighborhood[k] = local;
-        part.districts[local].members.push(k);
+        neighborhood[k] = district;
+        districts[district].push(k);
       });
-      seedScale *= s.layout.nodeSpacing / Math.max(1, districts.size);
-      list.forEach((id, k) => {
-        part.radius[k] = s.radius[id];
-        const district = part.neighborhood[k];
+      seedScale *= spacing / Math.max(1, ids.size);
+      list.forEach((_, k) => {
+        const district = neighborhood[k];
         const seed = district >= 0 ? seedCounts[district]++ : k;
-        const d = s.layout.nodeSpacing * Math.sqrt(seed + 0.5) * 0.6;
+        const d = spacing * Math.sqrt(seed + 0.5) * 0.6;
         const offset =
           district >= 0 ? seedScale * Math.sqrt(district + 0.5) : 0;
-        part.x[k] =
+        x[k] =
           Math.cos(seed * GOLDEN) * d + Math.cos(district * GOLDEN) * offset;
-        part.y[k] =
+        y[k] =
           Math.sin(seed * GOLDEN) * d + Math.sin(district * GOLDEN) * offset;
       });
-      prepare(part);
-      part.alpha = 1;
-      for (
-        let t = 0;
-        (!s.communities || t < 100) && part.alpha >= ALPHA_MIN;
-        t++
-      ) {
-        tick(part);
-        part.alpha *= 0.95;
-        if (now() - partStart >= 4) {
-          yield;
-          partStart = now();
-        }
-      }
+      return {
+        layout: s.layout,
+        communities: s.communities,
+        x,
+        y,
+        radius: Float64Array.from(list, (id) => s.radius[id]),
+        neighborhood,
+        districts,
+        ls: Int32Array.from(links, (k) => local.get(s.ls[k])!),
+        lt: Int32Array.from(links, (k) => local.get(s.lt[k])!),
+        lsim: Float64Array.from(links, (k) => s.lsim[k]),
+        lrank: Float64Array.from(links, (k) => s.lrank[k]),
+        lback: Uint8Array.from(links, (k) => s.lback[k]),
+        priority: s.priority.length
+          ? Uint8Array.from(links, (k) => s.priority[k])
+          : new Uint8Array(0),
+      };
+    };
+    const show = (g: number) => {
+      const list = lists[g];
+      const part = parts[g];
+      extent[g] = 0;
       for (let k = 0; k < list.length; k++)
         extent[g] = Math.max(extent[g], Math.hypot(part.x[k], part.y[k]));
-      parts.push({ list, x: part.x, y: part.y });
-    }
-    const multi = new Float64Array(groups);
-    for (let g = 0; g < groups; g++)
-      multi[g] =
-        lists[g].length > 1
-          ? Math.max(1, (extent[g] / s.layout.nodeSpacing) ** 2)
-          : 0;
-    const centres = s.bodies.length
-      ? { cx: new Float64Array(groups), cy: new Float64Array(groups) }
-      : yield* layoutCentres(
-          multi,
-          groupAffinity(s, groupOf, groups, multi),
-          groups,
-          s.layout,
-        );
-    if (s.bodies.length) {
-      const spacing = Math.sqrt(
-        extent
-          .subarray(0, groupCount)
-          .reduce((sum, r) => sum + (r + gap(s) / 2) ** 2, 0) /
-          Math.max(1, groupCount),
-      );
-      for (let g = 0; g < groupCount; g++) {
-        const d = spacing * 1.75 * Math.sqrt(g + 0.5);
-        centres.cx[g] = Math.cos(g * GOLDEN) * d;
-        centres.cy[g] = Math.sin(g * GOLDEN) * d;
+      list.forEach((id, k) => {
+        if (s.pinned[id] || s.hold[id]) return;
+        s.x[id] = estimate.cx[g] + part.x[k];
+        s.y[id] = estimate.cy[g] + part.y[k];
+      });
+      reveal(part.x, part.y, list, Array.from(list.keys()));
+      s.dirty = true;
+    };
+    // Helpers solve groups ahead while this worker solves the next unclaimed one; groups still show in order.
+    const epoch = ++placements;
+    solved.clear();
+    const claimed = new Map<number, { helper: Helper; at: number }>();
+    const returned: number[] = [];
+    let next = 0;
+    let shown = 0;
+    while (shown < order.length) {
+      // This worker solves the first group itself, so it shows without a round trip.
+      for (const helper of next ? helpers : [])
+        while (helper.busy < HELPER_QUEUE && next < order.length) {
+          const g = order[next++];
+          const part = job(g);
+          helper.busy++;
+          claimed.set(g, { helper, at: now() });
+          helper.port.postMessage({ epoch, group: g, part }, [
+            part.x.buffer,
+            part.y.buffer,
+          ]);
+        }
+      for (const [g, { at }] of claimed) {
+        const result = solved.get(g);
+        if (result?.epoch === epoch) {
+          solved.delete(g);
+          claimed.delete(g);
+          if (result.x) parts[g] = { x: result.x, y: result.y! };
+          else returned.push(g);
+        } else if (now() - at > HELPER_TIMEOUT_MS) {
+          // A stalled helper's group is solved here; its late answer is ignored.
+          claimed.delete(g);
+          returned.push(g);
+        }
       }
+      let advanced = false;
+      while (shown < order.length && parts[order[shown]]) {
+        show(order[shown++]);
+        advanced = true;
+      }
+      if (advanced) yield;
+      if (shown === order.length) break;
+      const g = returned.length
+        ? returned.pop()!
+        : next < order.length
+          ? order[next++]
+          : -1;
+      if (g >= 0) parts[g] = yield* solvePart(job(g));
+      else yield "idle";
     }
+
+    // Final centres from the measured sizes, warmed from the estimate.
+    const centres = yield* placeCentres(
+      s,
+      extent,
+      occupied(),
+      groupOf,
+      groups,
+      estimate,
+    );
+    const shownX = s.x.slice();
+    const shownY = s.y.slice();
     let reach = 0;
+    for (const g of order)
+      reach = Math.max(
+        reach,
+        Math.hypot(centres.cx[g], centres.cy[g]) + extent[g],
+      );
+    const lone: number[] = [];
     for (let g = 0; g < groups; g++)
-      if (multi[g])
-        reach = Math.max(
-          reach,
-          Math.hypot(centres.cx[g], centres.cy[g]) + extent[g],
-        );
-    let lone = 0;
-    const loneCount = lists.filter((l) => l.length === 1).length;
+      if (lists[g].length === 1) lone.push(lists[g][0]);
     const ring = Math.max(
       reach + s.layout.communityGap,
-      (loneCount * s.layout.nodeSpacing) / (Math.PI * 2),
+      (lone.length * spacing) / (Math.PI * 2),
     );
-    for (let g = 0; g < groups; g++) {
-      const part = parts[g];
-      part.list.forEach((id, k) => {
+    lone.forEach((id, k) => {
+      if (s.pinned[id] || s.hold[id]) return;
+      const angle = (k / lone.length) * Math.PI * 2;
+      shownX[id] = s.x[id] = Math.cos(angle) * ring;
+      shownY[id] = s.y[id] = Math.sin(angle) * ring;
+    });
+    for (const g of order)
+      lists[g].forEach((id, k) => {
         if (s.pinned[id] || s.hold[id]) return;
-        if (part.list.length === 1) {
-          const angle = (lone++ / loneCount) * Math.PI * 2;
-          s.x[id] = Math.cos(angle) * ring;
-          s.y[id] = Math.sin(angle) * ring;
-        } else {
-          s.x[id] = centres.cx[g] + part.x[k];
-          s.y[id] = centres.cy[g] + part.y[k];
-        }
+        s.x[id] = centres.cx[g] + parts[g].x[k];
+        s.y[id] = centres.cy[g] + parts[g].y[k];
       });
-    }
     measureBodies(s);
     if (s.bodies.length) {
       separateBodies(s);
+      let partStart = now();
       for (let t = 0; t < 72; t++) {
         if (!frozen) repelBodies(s, 1 - t / 72);
         attractBodies(s, 1 - t / 72);
@@ -1446,8 +1659,28 @@ export function meshRuntime(
       }
       applyBodies(s);
     }
+
+    // Lone songs appear on their ring while the groups glide from their estimates.
+    for (const id of lone) revealQueue.push(id);
+    const finalX = s.x.slice();
+    const finalY = s.y.slice();
+    for (let f = 1; f < GLIDE_FRAMES; f++) {
+      const t = f / GLIDE_FRAMES;
+      const e = t * t * (3 - 2 * t);
+      for (let i = 0; i < s.n; i++) {
+        s.x[i] = shownX[i] + (finalX[i] - shownX[i]) * e;
+        s.y[i] = shownY[i] + (finalY[i] - shownY[i]) * e;
+      }
+      s.dirty = true;
+      yield true;
+    }
+    s.x.set(finalX);
+    s.y.set(finalY);
+    measureBodies(s);
     s.dirty = true;
     s.alpha = Math.max(s.alpha, 0.15);
+    // Groups arrive pre-solved, so only their spacing is left to settle.
+    cooling = true;
   }
 
   // Up to `limit` nodes around the seeds, breadth first, for local repair.
@@ -1473,8 +1706,31 @@ export function meshRuntime(
   let state = createState(0, {} as MeshLayout);
   let frozen = false;
   let paused = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let placement: Generator<void, void> | null = null;
+  let timer: ReturnType<typeof setTimeout> | "port" | null = null;
+  let placement: Placement | null = null;
+  // Workers clamp nested zero-delay timers to 4 ms; a message port continues placement at once.
+  const port =
+    limitFrames && typeof MessageChannel !== "undefined"
+      ? new MessageChannel()
+      : null;
+  let portTurn = 0;
+  if (port)
+    port.port1.onmessage = ({ data }) => {
+      if (data === portTurn) loop();
+    };
+  function soon() {
+    if (!port) return setTimeout(loop, 0);
+    port.port2.postMessage(++portTurn);
+    return "port" as const;
+  }
+  function cancel() {
+    if (timer === "port") portTurn++;
+    else if (timer !== null) clearTimeout(timer);
+    timer = null;
+  }
+  let lastPost = 0;
+  // Set after a placement until the map settles or is touched; it cools faster.
+  let cooling = false;
   let stillDragging = false;
   let releaseTicks = 0;
   let interactive = false;
@@ -1875,6 +2131,7 @@ export function meshRuntime(
 
   function reheat() {
     interactive = true;
+    cooling = false;
     state.alphaTarget = 0.3;
     state.alpha = Math.max(state.alpha, 0.3);
     wake();
@@ -1888,7 +2145,7 @@ export function meshRuntime(
     // Let physics advance without queuing stale worker frames behind a slow paint.
     if (!settled && limitFrames) {
       if (awaitingPaint) {
-        if (drag) pendingFrame = true;
+        if (drag || placement || revealQueue.length) pendingFrame = true;
         return;
       }
       awaitingPaint = true;
@@ -1927,9 +2184,16 @@ export function meshRuntime(
       state.geometry++;
       state.dirty = false;
     }
+    lastPost = now();
+    const revealed = revealQueue.length
+      ? Int32Array.from(revealQueue)
+      : undefined;
+    revealQueue = [];
     scope.postMessage(
       {
         type: "tick",
+        placing: placement !== null,
+        revealed,
         interpolate: !!drag && !stillDragging && !frozen && !settled,
         indices,
         x,
@@ -1946,11 +2210,13 @@ export function meshRuntime(
         groupX.buffer,
         groupY.buffer,
         ...(indices ? [indices.buffer] : []),
+        ...(revealed ? [revealed.buffer] : []),
       ],
     );
   }
 
   function settle() {
+    cooling = false;
     springMask = undefined;
     springLinks = undefined;
     springs = [];
@@ -1969,8 +2235,8 @@ export function meshRuntime(
   }
 
   function fail(error: unknown) {
-    if (timer !== null) clearTimeout(timer);
-    timer = placement = null;
+    cancel();
+    placement = null;
     broken = true;
     const message = error instanceof Error ? error.message : String(error);
     scope.postMessage({ type: "error", message });
@@ -1989,11 +2255,27 @@ export function meshRuntime(
     if (paused || broken || stillDragging) return;
     const start = now();
     if (placement) {
+      let wait = false;
+      let idle = false;
       do {
-        if (placement.next().done) placement = null;
-      } while (placement && now() - start < chunkMs);
+        const next = placement.next();
+        if (next.done) placement = null;
+        else {
+          wait = next.value === true;
+          idle = next.value === "idle";
+        }
+      } while (placement && !wait && !idle && now() - start < chunkMs);
       if (placement) {
-        timer = setTimeout(loop, 0);
+        // Streamed groups show at most once per frame; a glide step waits for the next one.
+        if (wait || (revealQueue.length && now() - lastPost >= 16)) post(false);
+        // Helper answers queue behind a port that keeps posting to itself, so a timer lets them in.
+        timer = wait
+          ? setTimeout(loop, Math.max(0, 16 - (now() - start)))
+          : idle
+            ? setTimeout(loop, 2)
+            : helpers.some(({ busy }) => busy)
+              ? setTimeout(loop, 0)
+              : soon();
         return;
       }
       if (!frozen) {
@@ -2019,7 +2301,8 @@ export function meshRuntime(
       tick(sim);
       if (drag?.released && ++releaseTicks >= RELEASE_TICKS) drag = undefined;
       state.alpha +=
-        (state.alphaTarget - state.alpha) * (interactive ? 0.04 : 0.05);
+        (state.alphaTarget - state.alpha) *
+        (interactive ? 0.04 : cooling ? 0.09 : 0.05);
       if (now() - start > chunkMs) break;
     }
     if (skeleton) skin(skeleton);
@@ -2030,7 +2313,7 @@ export function meshRuntime(
   }
 
   function wake() {
-    if (!timer && !paused && !broken) timer = setTimeout(loop, 0);
+    if (!timer && !paused && !broken) timer = soon();
   }
 
   scope.onmessage = ({ data }) => {
@@ -2061,8 +2344,35 @@ export function meshRuntime(
     }
     revision = data.revision ?? revision;
     switch (data.type) {
+      case "helpers":
+        helpers = (data.ports as MessagePort[]).map((port) => {
+          const helper = { port, busy: 0 };
+          port.onmessage = ({ data: done }) => {
+            helper.busy--;
+            if (done.epoch === placements) solved.set(done.group, done);
+          };
+          return helper;
+        });
+        break;
+      case "helper": {
+        // This runtime only solves groups for the layout worker on the other end of the port.
+        const port = data.port as MessagePort;
+        port.onmessage = ({ data: { epoch, group, part } }) => {
+          try {
+            const solve = solvePart(part);
+            let result = solve.next();
+            while (!result.done) result = solve.next();
+            const { x, y } = result.value;
+            port.postMessage({ epoch, group, x, y }, [x.buffer, y.buffer]);
+          } catch {
+            port.postMessage({ epoch, group });
+          }
+        };
+        break;
+      }
       case "graph": {
         broken = false;
+        cooling = false;
         const s = createState(data.x.length, data.layout);
         s.x = data.x;
         s.y = data.y;
@@ -2091,6 +2401,7 @@ export function meshRuntime(
         skeleton = null;
         state = s;
         released.clear();
+        revealQueue = [];
         placement = data.rearrange ? rearrange(s) : null;
         buildBodies(s);
         for (let g = 0; g < s.bodies.length; g++) {
@@ -2251,6 +2562,7 @@ export function meshRuntime(
         drag = undefined;
         state.alphaTarget = 0;
         interactive = stillDragging = false;
+        revealQueue = [];
         placement = rearrange(state);
         state.active = null;
         wake();
@@ -2270,7 +2582,7 @@ export function meshRuntime(
         break;
       case "pause":
         paused = data.paused;
-        if (paused && timer) (clearTimeout(timer), (timer = null));
+        if (paused) cancel();
         wake();
         break;
     }

@@ -67,6 +67,7 @@ type MeshController = {
   setCommunities: (on: boolean) => void;
   resolution: number;
   setResolution: (resolution: number) => void;
+  detectCommunities: boolean;
   colorBy: MeshViewOptions["colorBy"];
   setColorBy: (colorBy: MeshViewOptions["colorBy"]) => void;
   rearrange: () => void;
@@ -135,6 +136,8 @@ export type MeshGraphProps = Omit<
   onCommunitiesChange?: (communities: boolean) => void;
   // Community resolution; higher values split into more, smaller groups.
   defaultResolution?: number;
+  // Off to use each node's `community` instead of detecting communities from the links.
+  detectCommunities?: boolean;
   // Dot colour: by category (falling back to group), detected community, or uniform.
   defaultColorBy?: MeshViewOptions["colorBy"];
   // Colour glows, radar charts (from `scores`) and artwork (from `image`) on the most prominent nodes.
@@ -191,6 +194,7 @@ export function MeshGraph({
   defaultCommunities = false,
   onCommunitiesChange,
   defaultResolution = 1,
+  detectCommunities = true,
   defaultColorBy = "category",
   decorations,
   frozen: frozenProp,
@@ -255,6 +259,7 @@ export function MeshGraph({
     layout,
     communities,
     resolution,
+    detectCommunities,
     colorBy,
     decorations: { glow, radar, images },
     frozen:
@@ -358,6 +363,7 @@ export function MeshGraph({
     setCommunities,
     resolution,
     setResolution,
+    detectCommunities,
     colorBy,
     setColorBy,
     rearrange,
@@ -559,7 +565,7 @@ export function MeshSettings({
               onCheckedChange={mesh.setCommunities}
             />
           </label>
-          {mesh.communities && (
+          {mesh.communities && mesh.detectCommunities && (
             <LabeledSlider
               label="Community resolution"
               min={0.2}

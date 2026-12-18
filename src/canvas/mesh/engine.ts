@@ -31,6 +31,8 @@ export type MeshGraphInput = {
   local?: number[];
 };
 
+const MAX_HELPERS = 3;
+
 // Runs the layout in a Web Worker, or on the main thread in short slices when workers are unavailable.
 export class MeshEngine {
   index = new Map<string, number>();
@@ -43,6 +45,11 @@ export class MeshEngine {
   private runtimeGeometry = -1;
   // False while freshly rearranged positions are pending.
   ready = false;
+  // True while a rearrange streams groups in; they can be drawn but not yet touched.
+  placing = false;
+  // Changes with every rearrange; `revealed` lists its placed nodes in appearance order.
+  placement = 0;
+  revealed: number[] = [];
   // False while the layout is still moving.
   settled = true;
   onTick: (settled: boolean) => void = () => {};
@@ -51,6 +58,7 @@ export class MeshEngine {
 
   private scope: MeshRuntimeScope | null = null;
   private worker: Worker | null = null;
+  private helpers: Worker[] = [];
   private watchdog = 0;
   private paintFrame = 0;
   private blend?: {
@@ -124,11 +132,33 @@ export class MeshEngine {
           this.fail(new Error("Could not read the layout worker response"));
       };
       this.worker = worker;
+      this.startHelpers(url, worker);
     } catch (error) {
       this.fail(error);
     } finally {
       if (url) URL.revokeObjectURL(url);
     }
+  }
+
+  // Spare cores solve groups during a rearrange; the layout worker talks to them directly.
+  private startHelpers(url: string, worker: Worker) {
+    const cores =
+      typeof navigator === "undefined" ? 1 : navigator.hardwareConcurrency || 1;
+    const ports: MessagePort[] = [];
+    try {
+      for (let k = 0; k < Math.min(MAX_HELPERS, cores - 2); k++) {
+        const helper = new Worker(url);
+        const channel = new MessageChannel();
+        helper.postMessage({ type: "helper", port: channel.port2 }, [
+          channel.port2,
+        ]);
+        this.helpers.push(helper);
+        ports.push(channel.port1);
+      }
+    } catch {
+      // The layout worker solves every group itself.
+    }
+    if (ports.length) worker.postMessage({ type: "helpers", ports }, ports);
   }
 
   private fail(cause: unknown) {
@@ -154,6 +184,8 @@ export class MeshEngine {
     this.interpolate(Infinity);
     this.worker?.terminate();
     this.worker = null;
+    for (const helper of this.helpers) helper.terminate();
+    this.helpers = [];
     clearTimeout(this.watchdog);
     const scope: MeshRuntimeScope = {
       onmessage: null,
@@ -167,6 +199,7 @@ export class MeshEngine {
     this.runtimeGeometry = -1;
     this.scope = scope;
     if (!this.graph) return;
+    if (!this.ready) this.restartReveal();
     this.send({ type: "pause", paused: this.paused });
     this.send({ type: "freeze", frozen: this.frozen });
     this.send({ type: "skeleton", on: this.skeleton });
@@ -234,7 +267,9 @@ export class MeshEngine {
       this.runtimeGeometry = data.geometry;
       this.geometry++;
     }
-    this.ready = true;
+    if (data.revealed) for (const i of data.revealed) this.revealed.push(i);
+    this.placing = data.placing;
+    this.ready = !data.placing;
     this.settled = data.settled;
     if (data.settled)
       for (const [index, { released }] of this.held)
@@ -319,6 +354,8 @@ export class MeshEngine {
     this.groupDrag = undefined;
     this.revision++;
     this.ready = !graph.rearrange;
+    this.placing = false;
+    if (graph.rearrange) this.restartReveal();
     this.send({
       type: "graph",
       ...graph,
@@ -407,9 +444,16 @@ export class MeshEngine {
     this.send({ type: "release", index });
   }
 
+  private restartReveal() {
+    this.placement++;
+    this.revealed = [];
+  }
+
   rearrange() {
     this.blend = undefined;
     this.ready = false;
+    this.placing = false;
+    this.restartReveal();
     this.revision++;
     this.send({ type: "rearrange" });
   }
@@ -438,6 +482,7 @@ export class MeshEngine {
     cancelAnimationFrame(this.paintFrame);
     clearTimeout(this.watchdog);
     this.worker?.terminate();
+    for (const helper of this.helpers) helper.terminate();
     this.scope?.onmessage?.({ data: { type: "pause", paused: true } });
   }
 }
