@@ -155,7 +155,7 @@ export type MeshGraphProps = Omit<
   highlight?: ReadonlySet<string>;
   // Keeps the camera centred on this node while it moves.
   follow?: string | null;
-  sizeBy?: "degree" | "uniform";
+  sizeBy?: "degree" | "uniform" | "weight";
   labels?: "auto" | "always" | "never";
   // 0..2; scales how many labels show at once.
   labelDensity?: number;

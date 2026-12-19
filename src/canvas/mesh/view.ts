@@ -34,6 +34,8 @@ export type MeshNodeData = {
   image?: string;
   // 0..1 values for a radar chart behind the dot; needs at least three.
   scores?: readonly number[];
+  // Size in connection-count units, used instead of the degree when `sizeBy` is `"weight"`.
+  weight?: number;
 };
 
 export type MeshDecorations = {
@@ -87,7 +89,7 @@ export type MeshViewOptions = {
   searchMode: "highlight" | "hide";
   highlight?: ReadonlySet<string>;
   follow?: string | null;
-  sizeBy: "degree" | "uniform";
+  sizeBy: "degree" | "uniform" | "weight";
   labels: "auto" | "always" | "never";
   labelDensity: number;
   hoverHighlight: boolean;
@@ -1104,8 +1106,12 @@ export class MeshView {
       degree[b]++;
     });
     this.degree = degree;
-    const radius = Float64Array.from(degree, (d) =>
-      options.sizeBy === "uniform" ? 5 : meshRadius(d),
+    const radius = Float64Array.from(degree, (d, i) =>
+      options.sizeBy === "uniform"
+        ? 5
+        : meshRadius(
+            options.sizeBy === "weight" ? (nodes[i].data?.weight ?? d) : d,
+          ),
     );
     if (
       radius.length !== this.radius.length ||
