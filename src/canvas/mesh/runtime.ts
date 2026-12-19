@@ -61,7 +61,7 @@ export function meshRuntime(
     communities: boolean;
     gravityScale: number;
     bodies: Body[];
-    bundles: { a: Body; b: Body; strength: number }[];
+    bundles: { a: Body; b: Body; strength: number; docked: boolean }[];
     dirty: boolean;
     geometry: number;
     localLinks: number[];
@@ -95,6 +95,8 @@ export function meshRuntime(
   const ALPHA_MIN = 0.001;
   const CONTACT_STEP = 12;
   const RELEASE_TICKS = 36;
+  // Communities this small with a single neighbour dock beside it.
+  const DOCKED_MEMBERS = 5;
   const hash = (value: string) => {
     let h = 0;
     for (let i = 0; i < value.length; i++)
@@ -849,11 +851,21 @@ export function meshRuntime(
       const tether = s.tether[i];
       if (tether >= 0) {
         const j = ls[tether] === i ? lt[tether] : ls[tether];
-        const dx = x[j] - x[i];
-        const dy = y[j] - y[i];
+        // A lone song docks just outside its neighbour's community, or near the neighbour itself.
+        const dock = s.communities ? s.bodies[s.group[j]] : undefined;
+        const tx = dock?.x ?? x[j];
+        const ty = dock?.y ?? y[j];
+        const dx = tx - x[i];
+        const dy = ty - y[i];
         const distance = Math.hypot(dx, dy);
-        const pull = Math.max(0, distance - layout.bridgeLength) * alpha * 0.04;
-        if (pull && distance) {
+        const rest = dock
+          ? Math.min(
+              ((dock.rx + gap(s) * 0.5) * distance) / (Math.abs(dx) || 1e-9),
+              ((dock.ry + gap(s) * 0.5) * distance) / (Math.abs(dy) || 1e-9),
+            ) + s.radius[i]
+          : layout.localLength + layout.localSpread;
+        const pull = (distance - rest) * alpha * (dock ? 0.06 : 0.04);
+        if (pull > 0 && distance) {
           vx[i] += (dx * pull) / distance;
           vy[i] += (dy * pull) / distance;
         }
@@ -1034,14 +1046,21 @@ export function meshRuntime(
     s.bundles = [];
     if (!s.bodies.length) return;
     const affinity = groupAffinity(s, s.group, s.bodies.length);
+    const links = new Map<Body, number>();
     for (const [key, strength] of affinity) {
       if (!strength) continue;
       const a = s.bodies[Math.floor(key / s.bodies.length)];
       const b = s.bodies[key % s.bodies.length];
       a.weight += strength;
       b.weight += strength;
-      s.bundles.push({ a, b, strength });
+      links.set(a, (links.get(a) ?? 0) + 1);
+      links.set(b, (links.get(b) ?? 0) + 1);
+      s.bundles.push({ a, b, strength, docked: false });
     }
+    const small = (body: Body) =>
+      body.members.length <= DOCKED_MEMBERS && links.get(body) === 1;
+    for (const bundle of s.bundles)
+      bundle.docked = small(bundle.a) !== small(bundle.b);
     measureBodies(s);
   }
 
@@ -1147,25 +1166,30 @@ export function meshRuntime(
       Math.min(0.06, s.layout.communityStrength * s.layout.bridgeStrength * 2) *
       alpha;
     const spacing = gap(s) + Math.max(20, s.layout.bridgeLength * 0.25);
-    for (const { a, b, strength } of s.bundles) {
+    for (const { a, b, strength, docked } of s.bundles) {
       if (!pull) break;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const length = Math.hypot(dx, dy);
       if (!length) continue;
+      // A small community linked only to one other docks beside it instead of floating at connector length.
+      const space = docked ? gap(s) * 0.5 : spacing;
       const rest =
         Math.min(
-          ((a.rx + b.rx + spacing) * length) / Math.abs(dx),
-          ((a.ry + b.ry + spacing) * length) / Math.abs(dy),
-        ) +
-        (1 - strength) * s.layout.bridgeSpread * 0.35;
+          ((a.rx + b.rx + space) * length) / Math.abs(dx),
+          ((a.ry + b.ry + space) * length) / Math.abs(dy),
+        ) + (docked ? 0 : (1 - strength) * s.layout.bridgeSpread * 0.35);
       const force =
-        (Math.min(30, Math.max(0, length - rest)) * strength * pull) / length;
-      if (!a.fixed) {
+        (Math.min(30, Math.max(0, length - rest)) *
+          (docked ? 0.06 * alpha : strength * pull)) /
+        length;
+      // Only the docking side moves, so a large community isn't tugged by its satellites.
+      const moveA = !docked || a.members.length < b.members.length;
+      if (!a.fixed && moveA) {
         a.fx += (dx * force) / Math.max(1, a.weight);
         a.fy += (dy * force) / Math.max(1, a.weight);
       }
-      if (!b.fixed) {
+      if (!b.fixed && (!docked || !moveA)) {
         b.fx -= (dx * force) / Math.max(1, b.weight);
         b.fy -= (dy * force) / Math.max(1, b.weight);
       }

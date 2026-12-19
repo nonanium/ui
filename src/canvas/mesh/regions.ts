@@ -315,12 +315,9 @@ export class CommunityRegions {
   private shapes: (Region | undefined)[] = [];
   private lastX = new Float64Array(0);
   private lastY = new Float64Array(0);
-  private pairs: [number, number][] | null = null;
+  private clusters: number[][] | null = null;
   private pairZoom = 0;
-  private merged = new Map<
-    number,
-    { dx: number; dy: number; region: Region }
-  >();
+  private merged = new Map<number, { offsets: number[][]; region: Region }>();
 
   invalidate(topology = false) {
     this.regionGeometry = -1;
@@ -333,7 +330,7 @@ export class CommunityRegions {
   }
 
   resetPairs() {
-    this.pairs = null;
+    this.clusters = null;
   }
 
   at({ x, y }: Point) {
@@ -461,6 +458,7 @@ export class CommunityRegions {
       : displayed;
   }
 
+  // Joins linked, nearby communities into one blob, so related content reads as one region.
   private mergeRegions(displayed: RegionFrame[], zoom: number, groups: number) {
     const bounds = ({ region: { shape }, dx, dy }: RegionFrame) => ({
       left: shape.left + dx,
@@ -468,113 +466,128 @@ export class CommunityRegions {
       top: shape.top + dy,
       bottom: shape.bottom + dy,
     });
+    type Box = ReturnType<typeof bounds>;
     const box = new Map(
       displayed.map((entry) => [entry.region.groups[0], bounds(entry)]),
     );
     const byGroup = new Map(
       displayed.map((entry) => [entry.region.groups[0], entry]),
     );
-    const near = (a: ReturnType<typeof bounds>, b: ReturnType<typeof bounds>) =>
+    const near = (a: Box, b: Box) =>
       Math.hypot(
         Math.max(0, a.left - b.right, b.left - a.right),
         Math.max(0, a.top - b.bottom, b.top - a.bottom),
       );
+    const union = (list: number[]) =>
+      list.reduce<Box>(
+        (all, g) => {
+          const b = box.get(g)!;
+          return {
+            left: Math.min(all.left, b.left),
+            right: Math.max(all.right, b.right),
+            top: Math.min(all.top, b.top),
+            bottom: Math.max(all.bottom, b.bottom),
+          };
+        },
+        { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity },
+      );
+    // A blob must not swallow a community that isn't part of it.
+    const clear = (list: number[]) => {
+      const outline = union(list);
+      for (const [g, other] of box)
+        if (!list.includes(g) && near(outline, other) < 3) return false;
+      return true;
+    };
+    const mergeable = (g: number) =>
+      byGroup.has(g) && !byGroup.get(g)!.region.shape.contours;
     if (
-      !this.pairs ||
+      !this.clusters ||
       zoom < this.pairZoom * 0.8 ||
       zoom > this.pairZoom * 1.25
     ) {
       this.pairZoom = zoom;
-      const linkCounts = new Map(
-        this.links!.map(({ a, b, count }) => [a * groups + b, count]),
-      );
+      const reach = 48 / zoom;
       const candidates: { a: number; b: number; score: number }[] = [];
-      const sorted = [...box].sort((a, b) => a[1].left - b[1].left);
-      const reach = 58 / zoom;
-      for (let i = 0; i < sorted.length; i++) {
-        const [ga, a] = sorted[i];
-        for (let j = i + 1; j < sorted.length; j++) {
-          const [gb, b] = sorted[j];
-          if (b.left - a.right > reach) break;
-          const distance = near(a, b);
-          if (distance > reach) continue;
-          const lo = Math.min(ga, gb),
-            hi = Math.max(ga, gb);
-          const count = linkCounts.get(lo * groups + hi) ?? 0;
-          candidates.push({
-            a: lo,
-            b: hi,
-            score: distance * zoom - 8 * Math.min(3, Math.log2(1 + count)),
-          });
-        }
+      for (const { a, b, count } of this.links!) {
+        if (!mergeable(a) || !mergeable(b)) continue;
+        const distance = near(box.get(a)!, box.get(b)!);
+        if (distance > reach) continue;
+        candidates.push({
+          a,
+          b,
+          score: distance * zoom - 8 * Math.min(3, Math.log2(1 + count)),
+        });
       }
-      this.pairs = [];
-      const used = new Set<number>();
+      const clusters = new Map<number, number[]>();
+      const owner = new Map<number, number>();
+      const find = (g: number) => owner.get(g) ?? g;
       for (const { a, b } of candidates.sort(
         (a, b) => a.score - b.score || a.a - b.a || a.b - b.b,
       )) {
-        if (used.has(a) || used.has(b)) continue;
-        this.pairs.push([a, b]);
-        used.add(a);
-        used.add(b);
+        const ra = find(a),
+          rb = find(b);
+        if (ra === rb) continue;
+        const joined = [
+          ...(clusters.get(ra) ?? [ra]),
+          ...(clusters.get(rb) ?? [rb]),
+        ];
+        if (!clear(joined)) continue;
+        const root = Math.min(ra, rb);
+        clusters.delete(ra);
+        clusters.delete(rb);
+        clusters.set(
+          root,
+          joined.sort((x, y) => x - y),
+        );
+        for (const g of joined) owner.set(g, root);
       }
+      this.clusters = [...clusters.values()];
     }
     const merged: RegionFrame[] = [];
-    for (const [ga, gb] of this.pairs) {
-      const a = byGroup.get(ga),
-        b = byGroup.get(gb);
-      if (!a || !b || a.region.shape.contours || b.region.shape.contours)
-        continue;
-      const ba = box.get(ga)!,
-        bb = box.get(gb)!;
-      if (near(ba, bb) * zoom > 72) continue;
-      const union = {
-        left: Math.min(ba.left, bb.left),
-        right: Math.max(ba.right, bb.right),
-        top: Math.min(ba.top, bb.top),
-        bottom: Math.max(ba.bottom, bb.bottom),
-      };
-      let clear = true;
-      for (const [g, other] of box) {
-        if (g !== ga && g !== gb && near(union, other) < 3) {
-          clear = false;
-          break;
-        }
-      }
-      if (!clear) continue;
-      let cached = this.merged.get(ga);
-      const dx = b.dx - a.dx,
-        dy = b.dy - a.dy;
+    for (const list of this.clusters) {
+      if (!list.every(mergeable)) continue;
+      // Every member must still sit close to another one, or the blob would bridge a gap.
+      const close = list.every((g) =>
+        list.some(
+          (h) => h !== g && near(box.get(g)!, box.get(h)!) * zoom <= 72,
+        ),
+      );
+      if (!close || !clear(list)) continue;
+      const [first, ...rest] = list.map((g) => byGroup.get(g)!);
+      const offsets = rest.map(({ dx, dy }) => [dx - first.dx, dy - first.dy]);
+      let cached = this.merged.get(list[0]);
       if (
         !cached ||
-        cached.dx !== dx ||
-        cached.dy !== dy ||
-        cached.region.groups[1] !== gb
+        cached.region.groups.join() !== list.join() ||
+        cached.offsets.some(
+          ([dx, dy], i) => dx !== offsets[i][0] || dy !== offsets[i][1],
+        )
       ) {
         cached = {
-          dx,
-          dy,
+          offsets,
           region: {
-            groups: [ga, gb],
-            count: a.region.count + b.region.count,
+            groups: list,
+            count: list.reduce(
+              (sum, g) => sum + byGroup.get(g)!.region.count,
+              0,
+            ),
             shape: regionShape([
-              ...a.region.shape.hull,
-              ...b.region.shape.hull.map(({ x, y }) => ({
-                x: x + dx,
-                y: y + dy,
-              })),
+              ...first.region.shape.hull,
+              ...rest.flatMap(({ region }, i) =>
+                region.shape.hull.map(({ x, y }) => ({
+                  x: x + offsets[i][0],
+                  y: y + offsets[i][1],
+                })),
+              ),
             ]),
             x: 0,
             y: 0,
           },
         };
-        this.merged.set(ga, cached);
+        this.merged.set(list[0], cached);
       }
-      box.set(ga, union);
-      box.delete(gb);
-      byGroup.delete(ga);
-      byGroup.delete(gb);
-      merged.push({ region: cached.region, dx: a.dx, dy: a.dy });
+      for (const g of list) byGroup.delete(g);
+      merged.push({ region: cached.region, dx: first.dx, dy: first.dy });
     }
     return [...byGroup.values(), ...merged];
   }
