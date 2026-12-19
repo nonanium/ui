@@ -61,7 +61,11 @@ export function meshRuntime(
     communities: boolean;
     gravityScale: number;
     bodies: Body[];
-    bundles: { a: Body; b: Body; strength: number; docked: boolean }[];
+    bundles: { a: Body; b: Body; strength: number }[];
+    // Whether any community docks beside another.
+    docking: boolean;
+    // Songs of small communities left free in the open, which links to other communities don't pull.
+    loose: Uint8Array;
     dirty: boolean;
     geometry: number;
     localLinks: number[];
@@ -86,6 +90,12 @@ export function meshRuntime(
     fy: number;
     fixed: boolean;
     weight: number;
+    // Index of the larger community this small one docks beside, or -1.
+    dock: number;
+    // The next most similar larger community, which a docked community faces; or -1.
+    lean: number;
+    // The most similar larger community, which a rearrange docks it beside again; or -1.
+    similar: number;
   };
 
   const now = () =>
@@ -95,7 +105,7 @@ export function meshRuntime(
   const ALPHA_MIN = 0.001;
   const CONTACT_STEP = 12;
   const RELEASE_TICKS = 36;
-  // Communities this small with a single neighbour dock beside it.
+  // Communities this small dock beside the larger community they are most similar to.
   const DOCKED_MEMBERS = 5;
   const hash = (value: string) => {
     let h = 0;
@@ -134,6 +144,8 @@ export function meshRuntime(
       gravityScale: 1,
       bodies: [],
       bundles: [],
+      docking: false,
+      loose: new Uint8Array(n),
       dirty: true,
       geometry: 0,
       localLinks: [],
@@ -789,6 +801,7 @@ export function meshRuntime(
       const a = ls[k];
       const b = lt[k];
       if (active && !active[a] && !active[b]) continue;
+      if ((s.loose[a] || s.loose[b]) && s.group[a] !== s.group[b]) continue;
       let dx = x[b] + vx[b] - x[a] - vx[a];
       const dy = y[b] + vy[b] - y[a] - vy[a];
       if (dx === 0 && dy === 0) dx = 1e-3;
@@ -908,6 +921,22 @@ export function meshRuntime(
         x[i] -= (dx / distance) * excess;
         y[i] -= (dy / distance) * excess;
       }
+    }
+    const spread = !grip || grip.released;
+    if (s.bodies.length > 1 && draggedNode < 0 && (spread || s.docking)) {
+      // Only awake communities move, but a docked one is measured against its host.
+      const measured = new Set<Body>();
+      for (const body of s.bodies) {
+        if (!body.members.length) continue;
+        if (active && !body.members.some((i) => active[i])) continue;
+        for (const b of [body, s.bodies[body.dock]])
+          if (b && !measured.has(b)) {
+            measured.add(b);
+            measureBody(s, b);
+          }
+      }
+      if (spread) repelBodies(s, alpha, true);
+      holdDocks(s);
     }
     if (s.bodies.length > 1 && interactive && draggedNode < 0) {
       // A third community can push a shared edge back into its first contact.
@@ -1041,27 +1070,117 @@ export function meshRuntime(
       fy: 0,
       fixed: false,
       weight: 0,
+      dock: -1,
+      lean: -1,
+      similar: -1,
     }));
     s.group.forEach((g, i) => s.bodies[g]?.members.push(i));
     s.bundles = [];
     if (!s.bodies.length) return;
-    const affinity = groupAffinity(s, s.group, s.bodies.length);
-    const links = new Map<Body, number>();
+    const groups = s.bodies.length;
+    const affinity = groupAffinity(s, s.group, groups);
+    const best = new Float64Array(groups);
+    const next = new Float64Array(groups);
     for (const [key, strength] of affinity) {
-      if (!strength) continue;
-      const a = s.bodies[Math.floor(key / s.bodies.length)];
-      const b = s.bodies[key % s.bodies.length];
+      const a = Math.floor(key / groups),
+        b = key % groups;
+      for (const [from, to] of [
+        [a, b],
+        [b, a],
+      ]) {
+        const body = s.bodies[from];
+        if (!small(body) || small(s.bodies[to])) continue;
+        if (strength > best[from]) {
+          next[from] = best[from];
+          body.lean = body.dock;
+          best[from] = strength;
+          body.dock = to;
+        } else if (strength > next[from]) {
+          next[from] = strength;
+          body.lean = to;
+        }
+      }
+    }
+    for (const body of s.bodies) body.similar = body.dock;
+    measureBodies(s);
+    dockStrays(s);
+    // Docked communities are placed beside their dock, so no link pulls them or weighs down their dock.
+    for (const [key, strength] of affinity) {
+      const a = s.bodies[Math.floor(key / groups)],
+        b = s.bodies[key % groups];
+      if (!strength || a.dock >= 0 || b.dock >= 0) continue;
       a.weight += strength;
       b.weight += strength;
-      links.set(a, (links.get(a) ?? 0) + 1);
-      links.set(b, (links.get(b) ?? 0) + 1);
-      s.bundles.push({ a, b, strength, docked: false });
+      s.bundles.push({ a, b, strength });
     }
-    const small = (body: Body) =>
-      body.members.length <= DOCKED_MEMBERS && links.get(body) === 1;
-    for (const bundle of s.bundles)
-      bundle.docked = small(bundle.a) !== small(bundle.b);
+    s.docking = s.bodies.some((body) => body.dock >= 0);
+  }
+
+  const small = (body: Body) =>
+    body.members.length > 0 && body.members.length <= DOCKED_MEMBERS;
+
+  // Small communities without a link to a larger one dock beside the nearest.
+  function dockStrays(s: State) {
+    const hosts = [...s.bodies.keys()].filter(
+      (g) => s.bodies[g].members.length && !small(s.bodies[g]),
+    );
+    for (const body of s.bodies) {
+      if (!small(body) || body.dock >= 0) continue;
+      let nearest = -1;
+      let distance = Infinity;
+      for (const g of hosts) {
+        const host = s.bodies[g];
+        const d = Math.hypot(host.x - body.x, host.y - body.y);
+        if (d < distance) ((distance = d), (nearest = g));
+      }
+      body.dock = nearest;
+    }
+  }
+
+  // Small communities dock beside the larger one whose outline they sit within the community gap of, or stay free where they are.
+  function dockByPosition(s: State, bodies: Body[]) {
     measureBodies(s);
+    const hosts = [...s.bodies.keys()].filter(
+      (g) => s.bodies[g].members.length && !small(s.bodies[g]),
+    );
+    for (const body of bodies) {
+      if (!small(body)) continue;
+      let nearest = -1;
+      let closest = gap(s);
+      for (const g of hosts) {
+        const host = s.bodies[g];
+        const dx = body.x - host.x,
+          dy = body.y - host.y;
+        const distance = Math.hypot(dx, dy) || 1e-3;
+        const surface =
+          distance -
+          dockDistance(s, host, body, dx / distance, dy / distance) +
+          dockGap(s);
+        if (surface < closest) ((closest = surface), (nearest = g));
+      }
+      body.dock = nearest;
+    }
+    s.docking = s.bodies.some((body) => body.dock >= 0);
+    loosen(s);
+  }
+
+  function loosen(s: State) {
+    s.loose.fill(0);
+    for (const body of s.bodies)
+      if (small(body) && body.dock < 0)
+        for (const i of body.members) s.loose[i] = 1;
+  }
+
+  // A dropped small community docks where it landed, in the full graph and the skeleton standing in for it.
+  function dropped(g: number) {
+    const body = state.bodies[g];
+    if (!body) return;
+    dockByPosition(state, [body]);
+    if (skeleton) {
+      skeleton.s.bodies[g].dock = body.dock;
+      skeleton.s.docking ||= body.dock >= 0;
+      loosen(skeleton.s);
+    }
   }
 
   function measureBodies(s: State) {
@@ -1110,54 +1229,72 @@ export function meshRuntime(
     }
   }
 
-  function repelBodies(s: State, alpha: number) {
-    const charge = s.layout.repulsion * alpha;
+  // Communities push each other apart like large nodes, the lighter one moving more.
+  function repelBodies(s: State, alpha: number, live = false) {
+    const charge = (s.layout.repulsion / 95) * alpha;
     if (!(charge > 0) || s.bodies.length < 2) return;
-    const range = gap(s) + 115;
+    const awake = (body: Body) =>
+      !s.active || body.members.some((i) => s.active![i]);
+    const ordered = s.bodies.filter(
+      (body) => body.members.length && body.dock < 0 && awake(body),
+    );
+    if (ordered.length < 2) return;
     const repelPair = (a: Body, b: Body) => {
-      const moveA = !a.fixed;
-      const moveB = !b.fixed;
-      if (!moveA && !moveB) return;
+      if (a.fixed && b.fixed) return;
+      const range =
+        gap(s) * 1.25 +
+        0.15 * Math.min(Math.max(a.rx, a.ry), Math.max(b.rx, b.ry));
       const x = b.x - a.x,
         y = b.y - a.y;
       const sx = Math.abs(x) - a.rx - b.rx;
       const sy = Math.abs(y) - a.ry - b.ry;
-      if (sx >= range || sy >= range) return;
       const surface = Math.hypot(Math.max(0, sx), Math.max(0, sy));
       if (surface >= range) return;
       const length = Math.hypot(x, y);
       const dx = length ? x / length : 1,
         dy = length ? y / length : 0;
-      const force = (charge / (surface + 32)) * (1 - surface / range);
-      if (moveA) {
-        a.fx -= dx * force * 0.35;
-        a.fy -= dy * force * 0.35;
-      }
-      if (moveB) {
-        b.fx += dx * force * 0.35;
-        b.fy += dy * force * 0.35;
-      }
+      const force = (live ? 0.05 : 0.12) * charge * (range - surface);
+      const total = a.members.length + b.members.length;
+      const shareA = a.fixed ? 0 : b.fixed ? 1 : b.members.length / total;
+      a.fx -= dx * force * shareA;
+      a.fy -= dy * force * shareA;
+      b.fx += dx * force * (1 - shareA);
+      b.fy += dy * force * (1 - shareA);
     };
     let minX = Infinity,
       maxX = -Infinity,
       minY = Infinity,
-      maxY = -Infinity;
-    for (const { x, y } of s.bodies) {
+      maxY = -Infinity,
+      extent = 0;
+    for (const { x, y, rx, ry } of ordered) {
       minX = Math.min(minX, x);
       maxX = Math.max(maxX, x);
       minY = Math.min(minY, y);
       maxY = Math.max(maxY, y);
+      extent = Math.max(extent, rx, ry);
     }
     // Sweep along the longer axis to avoid checking every pair in a vertical stack.
     const vertical = maxY - minY > maxX - minX;
     const start = (body: Body) =>
       vertical ? body.y - body.ry : body.x - body.rx;
-    const ordered = s.bodies.slice().sort((a, b) => start(a) - start(b));
+    // The widest range of any pair bounds the sweep.
+    const reach = gap(s) * 1.25 + 0.15 * extent;
+    ordered.sort((a, b) => start(a) - start(b));
     for (let i = 0; i < ordered.length; i++) {
       const a = ordered[i];
-      const end = (vertical ? a.y + a.ry : a.x + a.rx) + range;
+      const end = (vertical ? a.y + a.ry : a.x + a.rx) + reach;
       for (let j = i + 1; j < ordered.length && start(ordered[j]) < end; j++)
         repelPair(a, ordered[j]);
+    }
+    if (!live) return;
+    for (const body of ordered) {
+      if (!body.fx && !body.fy) continue;
+      for (const i of body.members) {
+        if (s.pinned[i] || s.hold[i]) continue;
+        s.vx[i] += body.fx;
+        s.vy[i] += body.fy;
+      }
+      body.fx = body.fy = 0;
     }
   }
 
@@ -1166,33 +1303,135 @@ export function meshRuntime(
       Math.min(0.06, s.layout.communityStrength * s.layout.bridgeStrength * 2) *
       alpha;
     const spacing = gap(s) + Math.max(20, s.layout.bridgeLength * 0.25);
-    for (const { a, b, strength, docked } of s.bundles) {
+    for (const { a, b, strength } of s.bundles) {
       if (!pull) break;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const length = Math.hypot(dx, dy);
       if (!length) continue;
-      // A small community linked only to one other docks beside it instead of floating at connector length.
-      const space = docked ? gap(s) * 0.5 : spacing;
       const rest =
         Math.min(
-          ((a.rx + b.rx + space) * length) / Math.abs(dx),
-          ((a.ry + b.ry + space) * length) / Math.abs(dy),
-        ) + (docked ? 0 : (1 - strength) * s.layout.bridgeSpread * 0.35);
+          ((a.rx + b.rx + spacing) * length) / Math.abs(dx),
+          ((a.ry + b.ry + spacing) * length) / Math.abs(dy),
+        ) +
+        (1 - strength) * s.layout.bridgeSpread * 0.35;
       const force =
-        (Math.min(30, Math.max(0, length - rest)) *
-          (docked ? 0.06 * alpha : strength * pull)) /
-        length;
-      // Only the docking side moves, so a large community isn't tugged by its satellites.
-      const moveA = !docked || a.members.length < b.members.length;
-      if (!a.fixed && moveA) {
+        (Math.min(30, Math.max(0, length - rest)) * strength * pull) / length;
+      if (!a.fixed) {
         a.fx += (dx * force) / Math.max(1, a.weight);
         a.fy += (dy * force) / Math.max(1, a.weight);
       }
-      if (!b.fixed && (!docked || !moveA)) {
+      if (!b.fixed) {
         b.fx -= (dx * force) / Math.max(1, b.weight);
         b.fy -= (dy * force) / Math.max(1, b.weight);
       }
+    }
+  }
+
+  const dockGap = (s: State) => Math.max(8, gap(s) * 0.2);
+
+  // Centre distance at which `body` sits a small gap outside `host` along the unit direction (ux, uy).
+  function dockDistance(
+    s: State,
+    host: Body,
+    body: Body,
+    ux: number,
+    uy: number,
+  ) {
+    const reach = ({ rx, ry }: Body) =>
+      (rx * ry) / (Math.hypot(ry * ux, rx * uy) || 1);
+    return reach(host) + reach(body) + dockGap(s);
+  }
+
+  // Spreads each host's docked communities around its outline, leaning towards their next most similar community.
+  function placeDocked(s: State) {
+    const hosts = new Map<number, Body[]>();
+    let cx = 0,
+      cy = 0,
+      count = 0;
+    for (const body of s.bodies) {
+      if (!body.members.length) continue;
+      if (body.dock >= 0) {
+        if (!body.fixed && !s.bodies[body.dock].fixed) {
+          const list = hosts.get(body.dock);
+          if (list) list.push(body);
+          else hosts.set(body.dock, [body]);
+        }
+      } else {
+        cx += body.x;
+        cy += body.y;
+        count++;
+      }
+    }
+    cx /= count || 1;
+    cy /= count || 1;
+    for (const [g, list] of hosts) {
+      const host = s.bodies[g];
+      const angle = new Map<Body, number>();
+      for (const body of list) {
+        const lean = body.lean >= 0 ? s.bodies[body.lean] : undefined;
+        const tx = lean ? lean.x - host.x : host.x - cx;
+        const ty = lean ? lean.y - host.y : host.y - cy;
+        const jitter =
+          ((hash(`dock:${body.members[0]}`) % 101) / 100 - 0.5) * 0.6;
+        angle.set(body, Math.atan2(ty, tx) + jitter);
+      }
+      list.sort((a, b) => angle.get(a)! - angle.get(b)!);
+      const radius = (host.rx + host.ry) / 2 + dockGap(s);
+      let ring = 0,
+        last = -Infinity,
+        first = 0;
+      for (const body of list) {
+        const size = 2 * Math.max(body.rx, body.ry) + 4;
+        const step = size / (radius + ring * size);
+        let a = Math.max(angle.get(body)!, last + step);
+        if (last === -Infinity) first = a;
+        // A full ring continues one body further out.
+        if (a - first > Math.PI * 2 - step) {
+          ring++;
+          a = angle.get(body)!;
+          first = a;
+        }
+        last = a;
+        const ux = Math.cos(a),
+          uy = Math.sin(a);
+        const d = dockDistance(s, host, body, ux, uy) + ring * size;
+        moveBody(body, host.x + ux * d - body.x, host.y + uy * d - body.y);
+      }
+    }
+  }
+
+  // Keeps each docked community a small gap outside its host's outline.
+  function holdDocks(s: State) {
+    for (const body of s.bodies) {
+      if (body.dock < 0 || !body.members.length) continue;
+      if (s.active && !body.members.some((i) => s.active![i])) continue;
+      const host = s.bodies[body.dock];
+      if (!host.members.length || body.fixed) continue;
+      // The held community follows the pointer; it docks again once released.
+      if (body === drag?.body && !drag.released) continue;
+      const dx = body.x - host.x,
+        dy = body.y - host.y;
+      const distance = Math.hypot(dx, dy) || 1e-3;
+      const ux = dx / distance,
+        uy = dy / distance;
+      const want = dockDistance(s, host, body, ux, uy);
+      const shift = Math.max(
+        -CONTACT_STEP,
+        Math.min(CONTACT_STEP, (distance - want) * 0.25),
+      );
+      if (Math.abs(shift) < 0.05) continue;
+      for (const i of body.members) {
+        s.x[i] -= ux * shift;
+        s.y[i] -= uy * shift;
+        // Drop the velocity that would carry it back across the target distance.
+        const along = s.vx[i] * ux + s.vy[i] * uy;
+        if (along * shift > 0) {
+          s.vx[i] -= ux * along;
+          s.vy[i] -= uy * along;
+        }
+      }
+      measureBody(s, body);
     }
   }
 
@@ -1459,6 +1698,9 @@ export function meshRuntime(
   function* rearrange(s: State): Placement {
     s.vx.fill(0);
     s.vy.fill(0);
+    // A rearrange docks small communities by similarity again, wherever they were dropped.
+    for (const body of s.bodies) body.dock = body.similar;
+    s.loose.fill(0);
     if (!s.bodies.length && s.n < 1000) {
       let index = 0;
       for (let i = 0; i < s.n; i++) {
@@ -1682,6 +1924,17 @@ export function meshRuntime(
         }
       }
       applyBodies(s);
+      measureBodies(s);
+      dockStrays(s);
+      placeDocked(s);
+      applyBodies(s);
+      measureBodies(s);
+      // Docked songs appear beside their community instead of gliding in from the ring.
+      for (const id of lone)
+        if (s.bodies[s.group[id]]?.dock >= 0) {
+          shownX[id] = s.x[id];
+          shownY[id] = s.y[id];
+        }
     }
 
     // Lone songs appear on their ring while the groups glide from their estimates.
@@ -1922,7 +2175,10 @@ export function meshRuntime(
     full.bodies.forEach((body, g) => {
       s.bodies[g].tx = body.tx;
       s.bodies[g].ty = body.ty;
+      s.bodies[g].dock = body.dock;
+      s.bodies[g].lean = body.lean;
     });
+    loosen(s);
     // Bind every other song to its three nearest skeleton nodes in the same community.
     const anchor = new Int32Array(n * 3).fill(-1);
     const weight = new Float64Array(n * 3);
@@ -2161,6 +2417,8 @@ export function meshRuntime(
     wake();
   }
   let revision = 0;
+  // The community being dragged, which docks where it is dropped.
+  let heldGroup = -1;
   // Set after an error, until a new graph arrives.
   let broken = false;
   const released = new Set<number>();
@@ -2432,6 +2690,8 @@ export function meshRuntime(
           s.bodies[g].tx = data.groupX?.[g] ?? 0;
           s.bodies[g].ty = data.groupY?.[g] ?? 0;
         }
+        // Without a new placement, the map's positions say where small communities were left.
+        if (!placement) dockByPosition(s, s.bodies);
         if (!placement && !frozen && !data.preservePositions) {
           separateBodies(s);
           applyBodies(s);
@@ -2508,6 +2768,7 @@ export function meshRuntime(
         break;
       }
       case "drag-group": {
+        heldGroup = data.group;
         const body = state.bodies[data.group];
         if (
           !body?.members.length ||
@@ -2565,6 +2826,8 @@ export function meshRuntime(
         break;
       }
       case "release-group":
+        if (heldGroup >= 0) dropped(heldGroup);
+        heldGroup = -1;
         if (drag) {
           // Only a pointer sample that has not been applied gets a final pull.
           drag.released = true;
@@ -2575,6 +2838,7 @@ export function meshRuntime(
         wake();
         break;
       case "release":
+        if (state.communities) dropped(state.group[data.index]);
         released.add(data.index);
         stillDragging = false;
         state.alphaTarget = 0;
