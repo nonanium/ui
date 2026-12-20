@@ -240,7 +240,8 @@ export function meshRuntime(
     s.adj = adj;
   }
 
-  // Barnes-Hut quadtree, stored in flat arrays and reused between ticks.
+  // Barnes-Hut quadtrees, stored in flat arrays and reused between ticks.
+  // With communities, each community has its own tree, so a song only walks its own and those within reach.
   let qCap = 0;
   let qx0 = new Float64Array(0);
   let qy0 = new Float64Array(0);
@@ -249,12 +250,29 @@ export function meshRuntime(
   let qpoint = new Int32Array(0);
   let qchild = new Int32Array(0);
   let qmass = new Float64Array(0);
-  let qgroup = new Int32Array(0);
   let qcx = new Float64Array(0);
   let qcy = new Float64Array(0);
   let qn = 0;
   let chain = new Int32Array(0);
   let stack = new Int32Array(0);
+  // Per tree slot (ungrouped songs in slot 0): its root cell, or -1 when summed directly, and the bounds of its songs.
+  let roots = new Int32Array(0);
+  let slotBox = new Float64Array(0);
+  let slotStart = new Int32Array(0);
+  let slotIndex = new Int32Array(0);
+  let slotX = new Float64Array(0);
+  let slotY = new Float64Array(0);
+  // Slots up to this size skip the tree: summing them directly is faster, and exact.
+  const DIRECT = 128;
+  // Tree slots by coarse cell of the charge range, as compressed lists with each entry's cell.
+  let nearStart = new Int32Array(0);
+  let nearSlot = new Int32Array(0);
+  let nearCell = new Int32Array(0);
+  let nearMask = 0;
+  let indexedSlot = new Uint8Array(0);
+  const wideSlots: number[] = [];
+  let forceX = 0;
+  let forceY = 0;
 
   function qreserve(capacity: number) {
     if (capacity <= qCap) return;
@@ -275,7 +293,6 @@ export function meshRuntime(
     qpoint = grow(qpoint, cap, (k) => new Int32Array(k));
     qchild = grow(qchild, cap * 4, (k) => new Int32Array(k));
     qmass = grow(qmass, cap, (k) => new Float64Array(k));
-    qgroup = grow(qgroup, cap, (k) => new Int32Array(k));
     qcx = grow(qcx, cap, (k) => new Float64Array(k));
     qcy = grow(qcy, cap, (k) => new Float64Array(k));
     stack = new Int32Array(cap);
@@ -328,66 +345,116 @@ export function meshRuntime(
     if (left !== Infinity) return { left, right, top, bottom };
   }
 
+  const chargeRange = (s: State) => gap(s) + 4 * s.layout.nodeSpacing;
+
+  function insert(root: number, i: number, x: Float64Array, y: Float64Array) {
+    let q = root;
+    for (let depth = 0; ; depth++) {
+      if (qtype[q] === 0) {
+        qtype[q] = 1;
+        qpoint[q] = i;
+        chain[i] = -1;
+        return;
+      }
+      if (qtype[q] === 1) {
+        const j = qpoint[q];
+        if ((x[j] === x[i] && y[j] === y[i]) || depth > 48) {
+          chain[i] = chain[j];
+          chain[j] = i;
+          return;
+        }
+        qtype[q] = 2;
+        qpoint[q] = -1;
+        const c = qchildFor(q, x[j], y[j]);
+        qtype[c] = 1;
+        qpoint[c] = j;
+      }
+      q = qchildFor(q, x[i], y[i]);
+    }
+  }
+
   function buildTree(s: State, bounds: ReturnType<typeof activeBounds>) {
-    const { n, x, y } = s;
+    const { n, x, y, group } = s;
     if (chain.length < n) chain = new Int32Array(n);
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
+    let minX = -Infinity;
+    let minY = -Infinity;
+    let maxX = Infinity;
+    let maxY = Infinity;
     if (bounds) {
       const margin = gap(s) + 4 * s.layout.nodeSpacing;
       minX = bounds.left - margin;
       minY = bounds.top - margin;
       maxX = bounds.right + margin;
       maxY = bounds.bottom + margin;
-    } else {
-      for (let i = 0; i < n; i++) {
-        if (x[i] < minX) minX = x[i];
-        if (y[i] < minY) minY = y[i];
-        if (x[i] > maxX) maxX = x[i];
-        if (y[i] > maxY) maxY = y[i];
-      }
     }
-    qreserve(n * 2 + 8);
-    qn = 0;
-    const root = qnew(minX, minY, Math.max(maxX - minX, maxY - minY) + 1);
+    // A group solved alone during placement has no bodies, so its songs share one tree.
+    const slots = s.communities ? s.bodies.length + 1 : 1;
+    if (roots.length < slots) {
+      roots = new Int32Array(slots);
+      slotStart = new Int32Array(slots + 2);
+    } else slotStart.fill(0, 0, slots + 2);
+    if (slotBox.length < slots * 4) slotBox = new Float64Array(slots * 4);
+    for (let g = 0; g < slots; g++) {
+      slotBox[g * 4] = slotBox[g * 4 + 2] = Infinity;
+      slotBox[g * 4 + 1] = slotBox[g * 4 + 3] = -Infinity;
+    }
+    const slotOf = (i: number) => (s.communities ? group[i] + 1 : 0);
     for (let i = 0; i < n; i++) {
-      if (bounds && (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY))
-        continue;
-      let q = root;
-      for (let depth = 0; ; depth++) {
-        if (qtype[q] === 0) {
-          qtype[q] = 1;
-          qpoint[q] = i;
-          chain[i] = -1;
-          break;
-        }
-        if (qtype[q] === 1) {
-          const j = qpoint[q];
-          if ((x[j] === x[i] && y[j] === y[i]) || depth > 48) {
-            chain[i] = chain[j];
-            chain[j] = i;
-            break;
-          }
-          qtype[q] = 2;
-          qpoint[q] = -1;
-          const c = qchildFor(q, x[j], y[j]);
-          qtype[c] = 1;
-          qpoint[c] = j;
-        }
-        q = qchildFor(q, x[i], y[i]);
-      }
+      const xi = x[i],
+        yi = y[i];
+      if (xi < minX || xi > maxX || yi < minY || yi > maxY) continue;
+      const g = slotOf(i);
+      slotStart[g + 1]++;
+      const b = g * 4;
+      if (xi < slotBox[b]) slotBox[b] = xi;
+      if (xi > slotBox[b + 1]) slotBox[b + 1] = xi;
+      if (yi < slotBox[b + 2]) slotBox[b + 2] = yi;
+      if (yi > slotBox[b + 3]) slotBox[b + 3] = yi;
+    }
+    // Each slot's songs side by side, so small slots are summed directly from one run of memory.
+    // Filling from the end leaves slot g spanning slotStart[g + 1] to slotStart[g + 2].
+    for (let g = 0; g < slots; g++) slotStart[g + 1] += slotStart[g];
+    slotStart[slots + 1] = slotStart[slots];
+    if (slotIndex.length < n) {
+      slotIndex = new Int32Array(n);
+      slotX = new Float64Array(n);
+      slotY = new Float64Array(n);
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      if (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY) continue;
+      const k = --slotStart[slotOf(i) + 1];
+      slotIndex[k] = i;
+      slotX[k] = x[i];
+      slotY[k] = y[i];
+    }
+    qreserve(n * 2 + slots + 8);
+    qn = 0;
+    for (let g = 0; g < slots; g++) {
+      const b = g * 4;
+      roots[g] =
+        slotStart[g + 2] - slotStart[g + 1] <= DIRECT
+          ? -1
+          : qnew(
+              slotBox[b],
+              slotBox[b + 2],
+              Math.max(
+                slotBox[b + 1] - slotBox[b],
+                slotBox[b + 3] - slotBox[b + 2],
+              ) + 1,
+            );
+    }
+    for (let g = 0; g < slots; g++) {
+      if (roots[g] < 0) continue;
+      for (let k = slotStart[g + 1]; k < slotStart[g + 2]; k++)
+        insert(roots[g], slotIndex[k], x, y);
     }
     // Children always have higher indices than their parents.
     for (let q = qn - 1; q >= 0; q--) {
       let mass = 0;
-      let group = -3;
       let sx = 0;
       let sy = 0;
       if (qtype[q] === 1) {
         for (let j = qpoint[q]; j >= 0; j = chain[j]) {
-          group = !mass || group === s.group[j] ? s.group[j] : -2;
           mass++;
           sx += x[j];
           sy += y[j];
@@ -396,61 +463,116 @@ export function meshRuntime(
         for (let k = 0; k < 4; k++) {
           const c = qchild[q * 4 + k];
           if (c < 0 || qmass[c] === 0) continue;
-          group = !mass || group === qgroup[c] ? qgroup[c] : -2;
           mass += qmass[c];
           sx += qcx[c] * qmass[c];
           sy += qcy[c] * qmass[c];
         }
       }
-      qgroup[q] = group;
       qmass[q] = mass;
       qcx[q] = mass ? sx / mass : 0;
       qcy[q] = mass ? sy / mass : 0;
     }
+    if (s.communities) indexSlots(slots, Math.abs(chargeRange(s)));
+    return slotStart[slots + 1];
   }
 
-  function charge(s: State, i: number, strength: number) {
-    const { x, y, vx, vy, communities } = s;
-    // Fade distant communities out so a long drag doesn't scatter the entire map.
-    const range = gap(s) + 4 * s.layout.nodeSpacing;
-    const inverseRange2 = 1 / (range * range);
-    const own = s.group[i];
+  // Lists every tree slot under each coarse cell within the charge range of its songs.
+  function indexSlots(slots: number, range: number) {
+    let entries = 0;
+    wideSlots.length = 0;
+    if (indexedSlot.length < slots) indexedSlot = new Uint8Array(slots);
+    else indexedSlot.fill(0, 0, slots);
+    const span = (g: number) => {
+      const b = g * 4;
+      return [
+        Math.floor((slotBox[b] - range) / range),
+        Math.floor((slotBox[b + 1] + range) / range),
+        Math.floor((slotBox[b + 2] - range) / range),
+        Math.floor((slotBox[b + 3] + range) / range),
+      ];
+    };
+    const empty = (g: number) => slotStart[g + 1] === slotStart[g + 2];
+    for (let g = 0; g < slots; g++) {
+      if (empty(g)) continue;
+      const [x0, x1, y0, y1] = span(g);
+      const cells = (x1 - x0 + 1) * (y1 - y0 + 1);
+      // Large or sparse bounds are cheaper to check than to enumerate.
+      if (
+        !(cells > 0 && cells <= 4096 && entries + cells <= 1 << 20) ||
+        x0 < -(2 ** 31) ||
+        y0 < -(2 ** 31) ||
+        x1 >= 2 ** 31 ||
+        y1 >= 2 ** 31
+      ) {
+        wideSlots.push(g);
+        continue;
+      }
+      indexedSlot[g] = 1;
+      entries += cells;
+    }
+    let size = 64;
+    while (size < entries * 2) size <<= 1;
+    nearMask = size - 1;
+    if (nearStart.length !== size + 1) nearStart = new Int32Array(size + 1);
+    else nearStart.fill(0);
+    if (nearSlot.length < entries) {
+      nearSlot = new Int32Array(entries);
+      nearCell = new Int32Array(entries * 2);
+    }
+    for (let pass = 0; pass < 2; pass++) {
+      for (let g = 0; g < slots; g++) {
+        if (!indexedSlot[g]) continue;
+        const [x0, x1, y0, y1] = span(g);
+        for (let cx = x0; cx <= x1; cx++)
+          for (let cy = y0; cy <= y1; cy++) {
+            const h = cellKey(cx, cy);
+            if (pass === 0) nearStart[h + 1]++;
+            else {
+              const k = nearStart[h]++;
+              nearSlot[k] = g;
+              nearCell[k * 2] = cx;
+              nearCell[k * 2 + 1] = cy;
+            }
+          }
+      }
+      // Prefix sums, then fill; filling advances each start to the next bucket's.
+      if (pass === 0)
+        for (let h = 0; h < size; h++) nearStart[h + 1] += nearStart[h];
+    }
+    for (let h = size; h > 0; h--) nearStart[h] = nearStart[h - 1];
+    nearStart[0] = 0;
+  }
+
+  const cellKey = (cx: number, cy: number) =>
+    ((cx * 73856093) ^ (cy * 19349663)) & nearMask;
+
+  // Adds the push from one tree to `forceX` and `forceY`.
+  function walk(s: State, root: number, i: number, strength: number) {
+    const { x, y } = s;
     const xi = x[i];
     const yi = y[i];
     let fx = 0;
     let fy = 0;
     let top = 0;
-    stack[top++] = 0;
+    stack[top++] = root;
     while (top > 0) {
       const q = stack[--top];
-      if (!qmass[q]) continue;
-      const dx = qcx[q] - xi;
-      const dy = qcy[q] - yi;
-      let l = dx * dx + dy * dy;
-      const w = qsize[q];
-      const group = qgroup[q];
-      if (communities && group !== own && group !== -2) {
-        // A cell holding only another community beyond the falloff exerts nothing.
-        const ox = Math.max(qx0[q] - xi, 0, xi - qx0[q] - w);
-        const oy = Math.max(qy0[q] - yi, 0, yi - qy0[q] - w);
-        if ((ox * ox + oy * oy) * inverseRange2 >= 1) continue;
-      }
       if (qtype[q] === 2) {
+        const dx = qcx[q] - xi;
+        const dy = qcy[q] - yi;
+        let l = dx * dx + dy * dy;
+        const w = qsize[q];
         if (w * w < THETA2 * l) {
           if (l < 1) l = Math.sqrt(l);
-          let f = (strength * qmass[q]) / l;
-          if (communities && group !== own) {
-            const falloff = 1 - l * inverseRange2;
-            if (falloff <= 0) continue;
-            f *= (group === -2 ? 1.25 : 1.75) * falloff * falloff;
-          }
+          const f = (strength * qmass[q]) / l;
           fx += dx * f;
           fy += dy * f;
         } else {
-          for (let k = 0; k < 4; k++) {
-            const c = qchild[q * 4 + k];
-            if (c >= 0) stack[top++] = c;
-          }
+          const c = q * 4;
+          if (qchild[c] >= 0) stack[top++] = qchild[c];
+          if (qchild[c + 1] >= 0) stack[top++] = qchild[c + 1];
+          if (qchild[c + 2] >= 0) stack[top++] = qchild[c + 2];
+          if (qchild[c + 3] >= 0) stack[top++] = qchild[c + 3];
         }
         continue;
       }
@@ -464,38 +586,187 @@ export function meshRuntime(
         }
         let d = ex * ex + ey * ey;
         if (d < 1) d = Math.sqrt(d);
-        let f = strength / d;
-        const group = s.group[j];
-        if (communities && group !== own) {
-          const falloff = 1 - d * inverseRange2;
-          if (falloff <= 0) continue;
-          f *= 1.75 * falloff * falloff;
-        }
+        const f = strength / d;
         fx += ex * f;
         fy += ey * f;
       }
     }
-    vx[i] += fx;
-    vy[i] += fy;
+    forceX += fx;
+    forceY += fy;
   }
 
-  // Spatial hash so collision only checks neighbouring cells.
-  let head = new Int32Array(0);
-  let nextInCell = new Int32Array(0);
+  // As `walk`, for another community's tree, whose push fades out over the charge range.
+  function walkFaded(
+    s: State,
+    root: number,
+    i: number,
+    strength: number,
+    inverseRange2: number,
+  ) {
+    const { x, y } = s;
+    const xi = x[i];
+    const yi = y[i];
+    let fx = 0;
+    let fy = 0;
+    let top = 0;
+    stack[top++] = root;
+    while (top > 0) {
+      const q = stack[--top];
+      const w = qsize[q];
+      // A cell beyond the falloff exerts nothing.
+      const x0 = qx0[q],
+        y0 = qy0[q];
+      const ox = Math.max(x0 - xi, 0, xi - x0 - w);
+      const oy = Math.max(y0 - yi, 0, yi - y0 - w);
+      if ((ox * ox + oy * oy) * inverseRange2 >= 1) continue;
+      if (qtype[q] === 2) {
+        const dx = qcx[q] - xi;
+        const dy = qcy[q] - yi;
+        let l = dx * dx + dy * dy;
+        if (w * w < THETA2 * l) {
+          if (l < 1) l = Math.sqrt(l);
+          const falloff = 1 - l * inverseRange2;
+          if (falloff <= 0) continue;
+          const f = ((strength * qmass[q]) / l) * (1.75 * falloff * falloff);
+          fx += dx * f;
+          fy += dy * f;
+        } else {
+          const c = q * 4;
+          if (qchild[c] >= 0) stack[top++] = qchild[c];
+          if (qchild[c + 1] >= 0) stack[top++] = qchild[c + 1];
+          if (qchild[c + 2] >= 0) stack[top++] = qchild[c + 2];
+          if (qchild[c + 3] >= 0) stack[top++] = qchild[c + 3];
+        }
+        continue;
+      }
+      for (let j = qpoint[q]; j >= 0; j = chain[j]) {
+        let ex = x[j] - xi;
+        let ey = y[j] - yi;
+        if (ex === 0 && ey === 0) {
+          ex = ((((i * 2654435761) ^ j) % 1000) / 1000 - 0.5) * 1e-3;
+          ey = 1e-3;
+        }
+        let d = ex * ex + ey * ey;
+        if (d < 1) d = Math.sqrt(d);
+        const falloff = 1 - d * inverseRange2;
+        if (falloff <= 0) continue;
+        const f = (strength / d) * (1.75 * falloff * falloff);
+        fx += ex * f;
+        fy += ey * f;
+      }
+    }
+    forceX += fx;
+    forceY += fy;
+  }
+
+  // Adds the push from every song of a small slot; another community's fades out over the charge range.
+  function sum(
+    g: number,
+    i: number,
+    xi: number,
+    yi: number,
+    strength: number,
+    inverseRange2: number,
+  ) {
+    let fx = 0,
+      fy = 0;
+    for (let k = slotStart[g + 1], end = slotStart[g + 2]; k < end; k++) {
+      let ex = slotX[k] - xi;
+      let ey = slotY[k] - yi;
+      if (ex === 0 && ey === 0) {
+        const j = slotIndex[k];
+        if (j === i) continue;
+        ex = ((((i * 2654435761) ^ j) % 1000) / 1000 - 0.5) * 1e-3;
+        ey = 1e-3;
+      }
+      let d = ex * ex + ey * ey;
+      if (d < 1) d = Math.sqrt(d);
+      let f = strength / d;
+      if (inverseRange2) {
+        const falloff = 1 - d * inverseRange2;
+        if (falloff <= 0) continue;
+        f *= 1.75 * falloff * falloff;
+      }
+      fx += ex * f;
+      fy += ey * f;
+    }
+    forceX += fx;
+    forceY += fy;
+  }
+
+  function chargeOther(
+    s: State,
+    i: number,
+    g: number,
+    xi: number,
+    yi: number,
+    strength: number,
+    inverseRange2: number,
+  ) {
+    const b = g * 4;
+    const ox = Math.max(slotBox[b] - xi, 0, xi - slotBox[b + 1]);
+    const oy = Math.max(slotBox[b + 2] - yi, 0, yi - slotBox[b + 3]);
+    if ((ox * ox + oy * oy) * inverseRange2 >= 1) return;
+    if (roots[g] >= 0) walkFaded(s, roots[g], i, strength, inverseRange2);
+    else sum(g, i, xi, yi, strength, inverseRange2);
+  }
+
+  function charge(s: State, i: number, strength: number) {
+    forceX = forceY = 0;
+    const xi = s.x[i],
+      yi = s.y[i];
+    const own = s.communities ? s.group[i] + 1 : 0;
+    if (roots[own] >= 0) walk(s, roots[own], i, strength);
+    else sum(own, i, xi, yi, strength, 0);
+    // Fade distant communities out so a long drag doesn't scatter the entire map.
+    const range = s.communities ? Math.abs(chargeRange(s)) : 0;
+    if (range > 0) {
+      const inverseRange2 = 1 / (range * range);
+      const cx = Math.floor(xi / range),
+        cy = Math.floor(yi / range);
+      const h = cellKey(cx, cy);
+      for (let k = nearStart[h]; k < nearStart[h + 1]; k++) {
+        const g = nearSlot[k];
+        if (g === own || nearCell[k * 2] !== cx || nearCell[k * 2 + 1] !== cy)
+          continue;
+        chargeOther(s, i, g, xi, yi, strength, inverseRange2);
+      }
+      for (const g of wideSlots)
+        if (g !== own) chargeOther(s, i, g, xi, yi, strength, inverseRange2);
+    }
+    s.vx[i] += forceX;
+    s.vy[i] += forceY;
+  }
+
+  // Songs sorted by collision cell into contiguous arrays: a dense row-major grid when the map is
+  // compact enough, so the three cells of each neighbouring row form one scan, otherwise a hash.
+  let cellStart = new Int32Array(0);
+  let cellIndex = new Int32Array(0);
+  let cellKeys = new Int32Array(0);
+  let sortedX = new Float64Array(0);
+  let sortedY = new Float64Array(0);
+  let sortedR = new Float64Array(0);
+  let sortedCX = new Float64Array(0);
+  let sortedCY = new Float64Array(0);
   function collide(s: State, bounds: ReturnType<typeof activeBounds>) {
     const { n, x, y, vx, vy, radius, active } = s;
     let maxR = 0;
     for (let i = 0; i < n; i++) if (radius[i] > maxR) maxR = radius[i];
     const pad = 6;
     const cell = maxR * 2 + pad;
-    let size = 1;
-    while (size < n * 2) size <<= 1;
-    const mask = size - 1;
-    if (head.length !== size) head = new Int32Array(size);
-    head.fill(-1);
-    if (nextInCell.length < n) nextInCell = new Int32Array(n);
-    const key = (cx: number, cy: number) =>
-      ((cx * 73856093) ^ (cy * 19349663)) & mask;
+    if (cellKeys.length < n) {
+      cellKeys = new Int32Array(n);
+      cellIndex = new Int32Array(n);
+      sortedX = new Float64Array(n);
+      sortedY = new Float64Array(n);
+      sortedR = new Float64Array(n);
+      sortedCX = new Float64Array(n);
+      sortedCY = new Float64Array(n);
+    }
+    let left = Infinity,
+      top = Infinity,
+      right = -Infinity,
+      bottom = -Infinity;
     for (let i = 0; i < n; i++) {
       if (
         bounds &&
@@ -503,48 +774,100 @@ export function meshRuntime(
           x[i] > bounds.right + cell ||
           y[i] < bounds.top - cell ||
           y[i] > bounds.bottom + cell)
-      )
+      ) {
+        cellKeys[i] = -1;
         continue;
-      const h = key(Math.floor(x[i] / cell), Math.floor(y[i] / cell));
-      nextInCell[i] = head[h];
-      head[h] = i;
+      }
+      cellKeys[i] = 0;
+      const cx = Math.floor(x[i] / cell),
+        cy = Math.floor(y[i] / cell);
+      if (cx < left) left = cx;
+      if (cx > right) right = cx;
+      if (cy < top) top = cy;
+      if (cy > bottom) bottom = cy;
     }
+    if (left === Infinity) return;
+    // One empty column on each side keeps neighbouring rows from wrapping.
+    const columns = right - left + 3;
+    const rows = bottom - top + 1;
+    const dense = columns * rows <= Math.min(32 * n + 64, 1 << 22);
+    let size = 1;
+    if (dense) size = columns * rows;
+    else while (size < n * 2) size <<= 1;
+    const mask = size - 1;
+    const key = (cx: number, cy: number) =>
+      dense
+        ? (cy - top) * columns + cx - left + 1
+        : ((cx * 73856093) ^ (cy * 19349663)) & mask;
+    if (cellStart.length < size + 2) cellStart = new Int32Array(size + 2);
+    else cellStart.fill(0, 0, size + 2);
     for (let i = 0; i < n; i++) {
+      if (cellKeys[i] < 0) continue;
+      const h = key(Math.floor(x[i] / cell), Math.floor(y[i] / cell));
+      cellKeys[i] = h;
+      cellStart[h + 1]++;
+    }
+    for (let h = 1; h <= size; h++) cellStart[h] += cellStart[h - 1];
+    cellStart[size + 1] = cellStart[size];
+    // Filling from the end leaves cell h spanning cellStart[h + 1] to cellStart[h + 2].
+    for (let i = n - 1; i >= 0; i--) {
+      const h = cellKeys[i];
+      if (h < 0) continue;
+      const k = --cellStart[h + 1];
+      cellIndex[k] = i;
+      sortedX[k] = x[i];
+      sortedY[k] = y[i];
+      sortedR[k] = radius[i];
+      sortedCX[k] = Math.floor(x[i] / cell);
+      sortedCY[k] = Math.floor(y[i] / cell);
+    }
+    const pair = (i: number, k: number, skeletonGroup: number) => {
+      let dx = sortedX[k] - x[i];
+      let dy = sortedY[k] - y[i];
+      const gap = radius[i] + sortedR[k] + pad;
+      if (dx * dx + dy * dy >= gap * gap) return;
+      const j = cellIndex[k];
+      if (j === i) return;
+      const both = !active || active[j];
+      if (both && j < i) return;
+      if (skeletonGroup >= 0 && skeletonGroup === s.group[j]) return;
+      if (dx === 0 && dy === 0) {
+        const angle = ((i + j) * GOLDEN) % (2 * Math.PI);
+        dx = Math.cos(angle) * 1e-3;
+        dy = Math.sin(angle) * 1e-3;
+      }
+      const d = Math.sqrt(dx * dx + dy * dy);
+      const push = ((gap - d) / d) * 0.5;
+      vx[i] -= dx * push;
+      vy[i] -= dy * push;
+      if (both) {
+        vx[j] += dx * push;
+        vy[j] += dy * push;
+      }
+    };
+    // Visit only songs inside the collision bounds, in bucket order.
+    const count = cellStart[size + 1];
+    for (let o = 0; o < count; o++) {
+      const i = cellIndex[o];
       if (active && !active[i]) continue;
-      const cx = Math.floor(x[i] / cell);
-      const cy = Math.floor(y[i] / cell);
-      for (let ox = -1; ox <= 1; ox++) {
-        for (let oy = -1; oy <= 1; oy++) {
-          for (let j = head[key(cx + ox, cy + oy)]; j >= 0; j = nextInCell[j]) {
-            if (
-              j === i ||
-              Math.floor(x[j] / cell) !== cx + ox ||
-              Math.floor(y[j] / cell) !== cy + oy
-            )
-              continue;
-            const both = !active || active[j];
-            if (both && j < i) continue;
-            if (s.skeleton && s.group[i] >= 0 && s.group[i] === s.group[j])
-              continue;
-            let dx = x[j] - x[i];
-            let dy = y[j] - y[i];
-            if (dx === 0 && dy === 0) {
-              const angle = ((i + j) * GOLDEN) % (2 * Math.PI);
-              dx = Math.cos(angle) * 1e-3;
-              dy = Math.sin(angle) * 1e-3;
-            }
-            const gap = radius[i] + radius[j] + pad;
-            const d2 = dx * dx + dy * dy;
-            if (d2 >= gap * gap) continue;
-            const d = Math.sqrt(d2);
-            const push = ((gap - d) / d) * 0.5;
-            vx[i] -= dx * push;
-            vy[i] -= dy * push;
-            if (both) {
-              vx[j] += dx * push;
-              vy[j] += dy * push;
-            }
-          }
+      const ci = Math.floor(x[i] / cell),
+        cj = Math.floor(y[i] / cell);
+      const skeletonGroup = s.skeleton ? s.group[i] : -1;
+      for (let oy = -1; oy <= 1; oy++) {
+        const cy = cj + oy;
+        if (dense) {
+          if (cy < top || cy > bottom) continue;
+          const row = key(ci, cy);
+          for (let k = cellStart[row], end = cellStart[row + 3]; k < end; k++)
+            pair(i, k, skeletonGroup);
+          continue;
+        }
+        for (let ox = -1; ox <= 1; ox++) {
+          const cx = ci + ox;
+          const h = key(cx, cy);
+          for (let k = cellStart[h + 1], end = cellStart[h + 2]; k < end; k++)
+            if (sortedCX[k] === cx && sortedCY[k] === cy)
+              pair(i, k, skeletonGroup);
         }
       }
     }
@@ -815,11 +1138,13 @@ export function meshRuntime(
     }
     const bounds = activeBounds(s);
     if (layout.repulsion) {
-      buildTree(s, bounds);
+      const count = buildTree(s, bounds);
       const strength = -layout.repulsion * alpha;
-      for (let i = 0; i < n; i++)
+      for (let k = 0; k < count; k++) {
+        const i = slotIndex[k];
         if ((!active || active[i]) && !pinned[i] && !hold[i])
           charge(s, i, strength);
+      }
     }
     collide(s, bounds);
     for (const district of s.districts) {
@@ -853,8 +1178,11 @@ export function meshRuntime(
         vy[i] = 0;
         continue;
       }
-      const body = s.communities ? s.bodies[s.group[i]] : undefined;
-      const district = s.districts[s.neighborhood[i]];
+      // Negative indices would leave the arrays' fast path.
+      const own = s.group[i],
+        hood = s.neighborhood[i];
+      const body = s.communities && own >= 0 ? s.bodies[own] : undefined;
+      const district = hood >= 0 ? s.districts[hood] : undefined;
       const town = district ? 0.075 * alpha * layout.springStrength : 0;
       const g = body
         ? (district ? 0.018 : 0.05) * alpha * s.gravityScale
@@ -865,7 +1193,8 @@ export function meshRuntime(
       if (tether >= 0) {
         const j = ls[tether] === i ? lt[tether] : ls[tether];
         // A lone song docks just outside its neighbour's community, or near the neighbour itself.
-        const dock = s.communities ? s.bodies[s.group[j]] : undefined;
+        const dock =
+          s.communities && s.group[j] >= 0 ? s.bodies[s.group[j]] : undefined;
         const tx = dock?.x ?? x[j];
         const ty = dock?.y ?? y[j];
         const dx = tx - x[i];
@@ -2067,12 +2396,13 @@ export function meshRuntime(
         )
           next = k;
       if (!picked.length) picked.push(members[next]);
+      // Squared distances order the same and skip the square roots.
       const cover = (i: number) => {
-        for (let k = 0; k < members.length; k++)
-          reach[k] = Math.min(
-            reach[k],
-            Math.hypot(x[members[k]] - x[i], y[members[k]] - y[i]),
-          );
+        for (let k = 0; k < members.length; k++) {
+          const dx = x[members[k]] - x[i],
+            dy = y[members[k]] - y[i];
+          reach[k] = Math.min(reach[k], dx * dx + dy * dy);
+        }
       };
       picked.forEach(cover);
       while (picked.length < count) {
@@ -2124,13 +2454,14 @@ export function meshRuntime(
     for (const picked of picks) {
       const nodes = picked.map((i) => local[i]);
       for (let p = 0; p < nodes.length; p++) {
+        const from = nodes[p];
+        const distance = (a: number) =>
+          (s.x[a] - s.x[from]) ** 2 + (s.y[a] - s.y[from]) ** 2;
         const order = nodes
           .filter((_, q) => q !== p)
-          .sort(
-            (a, b) =>
-              Math.hypot(s.x[a] - s.x[nodes[p]], s.y[a] - s.y[nodes[p]]) -
-              Math.hypot(s.x[b] - s.x[nodes[p]], s.y[b] - s.y[nodes[p]]),
-          );
+          .map((a) => ({ a, d: distance(a) }))
+          .sort((a, b) => a.d - b.d)
+          .map(({ a }) => a);
         for (const q of order.slice(0, 3)) brace(nodes[p], q);
         // A spanning brace keeps every skeleton connected.
         if (p > 0) {
@@ -2182,24 +2513,42 @@ export function meshRuntime(
     // Bind every other song to its three nearest skeleton nodes in the same community.
     const anchor = new Int32Array(n * 3).fill(-1);
     const weight = new Float64Array(n * 3);
+    const skeletonNodes = picks.map((picked) => picked.map((j) => local[j]));
+    const nearD = new Float64Array(3),
+      nearK = new Int32Array(3);
     for (let i = 0; i < n; i++) {
       if (local[i] >= 0) continue;
-      const nodes = picks[full.group[i]].map((j) => local[j]);
-      const near = nodes
-        .map((k) => [Math.hypot(s.x[k] - x[i], s.y[k] - y[i]), k])
-        .sort((a, b) => a[0] - b[0])
-        .slice(0, 3);
+      // The three nearest, earlier nodes first on ties.
+      let found = 0;
+      for (const k of skeletonNodes[full.group[i]]) {
+        const dx = s.x[k] - x[i],
+          dy = s.y[k] - y[i];
+        const d = dx * dx + dy * dy;
+        let q = Math.min(found, 3);
+        while (q > 0 && nearD[q - 1] > d) {
+          if (q < 3) ((nearD[q] = nearD[q - 1]), (nearK[q] = nearK[q - 1]));
+          q--;
+        }
+        if (q < 3) ((nearD[q] = d), (nearK[q] = k));
+        found++;
+      }
+      const near = Math.min(found, 3);
+      for (let q = 0; q < near; q++) nearD[q] = Math.sqrt(nearD[q]);
       let total = 0;
-      near.forEach(([d], q) => (total += weight[i * 3 + q] = 1 / (d * d + 1)));
-      near.forEach(([, k], q) => {
-        anchor[i * 3 + q] = k;
+      for (let q = 0; q < near; q++)
+        total += weight[i * 3 + q] = 1 / (nearD[q] * nearD[q] + 1);
+      for (let q = 0; q < near; q++) {
+        anchor[i * 3 + q] = nearK[q];
         weight[i * 3 + q] /= total;
-      });
+      }
       // Grow the nearest skeleton node over the songs it carries.
-      const [d, k] = near[0];
+      const k = nearK[0];
       s.radius[k] = Math.max(
         s.radius[k],
-        Math.min(d * 0.5 + full.radius[i], 1.25 * full.layout.nodeSpacing),
+        Math.min(
+          nearD[0] * 0.5 + full.radius[i],
+          1.25 * full.layout.nodeSpacing,
+        ),
       );
     }
     return {

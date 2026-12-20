@@ -36,7 +36,11 @@ export function regionShape(points: Point[]): RegionShape {
     result.pop();
     return result;
   };
-  const hull = [...half(points), ...half(points.reverse())];
+  return hullShape([...half(points), ...half(points.reverse())]);
+}
+
+// Rounds a counterclockwise hull that starts at its leftmost, then topmost, vertex.
+function hullShape(hull: Point[]): RegionShape {
   const path = new Path2D();
   let left = Infinity,
     right = -Infinity,
@@ -77,6 +81,161 @@ export function regionShape(points: Point[]): RegionShape {
     top: top - COMMUNITY_PADDING,
     bottom: bottom + COMMUNITY_PADDING,
   };
+}
+
+// Corner scratch space, shared by every outline.
+let cornerX = new Float64Array(0);
+let cornerY = new Float64Array(0);
+let pocket = new Int32Array(0);
+// The extreme corners in eight directions, counterclockwise from +x, and each octagon edge as a·x + b·y + c > 0 inside.
+const ex = new Float64Array(8),
+  ey = new Float64Array(8),
+  best = new Float64Array(8),
+  edgeA = new Float64Array(8),
+  edgeB = new Float64Array(8),
+  edgeC = new Float64Array(8),
+  edgeReach = new Float64Array(8),
+  heads = new Int32Array(8);
+
+// The outline of the squares around songs. Corners outside the octagon of extreme corners
+// lie in one pocket per octagon edge, and each pocket is closed by quickhull, so no sort is needed.
+function squaresShape(
+  xs: Float64Array,
+  ys: Float64Array,
+  rs: Float64Array,
+  count: number,
+) {
+  best.fill(-Infinity);
+  const extreme = (d: number, cx: number, cy: number, reach: number) => {
+    if (reach > best[d]) {
+      best[d] = reach;
+      ex[d] = cx;
+      ey[d] = cy;
+    }
+  };
+  for (let k = 0; k < count; k++) {
+    const left = xs[k] - rs[k],
+      right = xs[k] + rs[k],
+      top = ys[k] - rs[k],
+      bottom = ys[k] + rs[k];
+    extreme(0, right, top, right);
+    extreme(1, right, bottom, right + bottom);
+    extreme(2, left, bottom, bottom);
+    extreme(3, left, bottom, -left + bottom);
+    extreme(4, left, top, -left);
+    extreme(5, left, top, -left - top);
+    extreme(6, left, top, -top);
+    extreme(7, right, top, right - top);
+  }
+  if (cornerX.length < count * 4) {
+    cornerX = new Float64Array(count * 4);
+    cornerY = new Float64Array(count * 4);
+    pocket = new Int32Array(count * 4);
+  }
+  // Pockets as linked lists of corners; a corner lies outside at most one octagon edge.
+  heads.fill(-1);
+  let corners = 0;
+  // A square's corner reaches at most r·(|a| + |b|) past its centre's edge test.
+  for (let d = 0; d < 8; d++) {
+    const e = (d + 1) % 8;
+    edgeA[d] = -(ey[e] - ey[d]);
+    edgeB[d] = ex[e] - ex[d];
+    edgeC[d] = -edgeA[d] * ex[d] - edgeB[d] * ey[d];
+    edgeReach[d] = Math.abs(edgeA[d]) + Math.abs(edgeB[d]);
+  }
+  const inside = (x: number, y: number, r: number) => {
+    for (let d = 0; d < 8; d++)
+      if (edgeA[d] * x + edgeB[d] * y + edgeC[d] - r * edgeReach[d] <= 0)
+        return false;
+    return true;
+  };
+  const sort = (x: number, y: number) => {
+    for (let d = 0; d < 8; d++) {
+      const e = (d + 1) % 8;
+      if ((ex[e] - ex[d]) * (y - ey[d]) - (ey[e] - ey[d]) * (x - ex[d]) < 0) {
+        cornerX[corners] = x;
+        cornerY[corners] = y;
+        pocket[corners] = heads[d];
+        heads[d] = corners++;
+        return;
+      }
+    }
+  };
+  for (let k = 0; k < count; k++) {
+    const x = xs[k],
+      y = ys[k],
+      r = rs[k];
+    // Leave a margin for rounding; corners near an edge still go through the exact test.
+    if (inside(x, y, r * 1.001 + 1e-6)) continue;
+    sort(x - r, y - r);
+    sort(x + r, y - r);
+    sort(x + r, y + r);
+    sort(x - r, y + r);
+  }
+  const hull: Point[] = [];
+  // Appends the hull strictly outside a→b, excluding both ends, for the corners listed from `head`.
+  const close = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    head: number,
+  ) => {
+    let far = -1,
+      distance = 0;
+    for (let k = head; k >= 0; k = pocket[k]) {
+      const outside =
+        (by - ay) * (cornerX[k] - ax) - (bx - ax) * (cornerY[k] - ay);
+      if (outside > distance) ((distance = outside), (far = k));
+    }
+    if (far < 0) return;
+    const fx = cornerX[far],
+      fy = cornerY[far];
+    let before = -1,
+      after = -1;
+    for (let k = head; k >= 0;) {
+      const next = pocket[k];
+      if ((fy - ay) * (cornerX[k] - ax) - (fx - ax) * (cornerY[k] - ay) > 0) {
+        pocket[k] = before;
+        before = k;
+      } else if (
+        (by - fy) * (cornerX[k] - fx) - (bx - fx) * (cornerY[k] - fy) >
+        0
+      ) {
+        pocket[k] = after;
+        after = k;
+      }
+      k = next;
+    }
+    close(ax, ay, fx, fy, before);
+    hull.push({ x: fx, y: fy });
+    close(fx, fy, bx, by, after);
+  };
+  for (let d = 0; d < 8; d++) {
+    hull.push({ x: ex[d], y: ey[d] });
+    const e = (d + 1) % 8;
+    close(ex[d], ey[d], ex[e], ey[e], heads[d]);
+  }
+  // Extreme corners may repeat or sit on a straight edge; keep only turning vertices.
+  const kept: Point[] = [];
+  for (const point of hull) {
+    while (kept.length > 1 && cross(kept.at(-2)!, kept.at(-1)!, point) <= 0)
+      kept.pop();
+    kept.push(point);
+  }
+  while (kept.length > 2) {
+    if (cross(kept.at(-2)!, kept.at(-1)!, kept[0]) <= 0) kept.pop();
+    else if (cross(kept.at(-1)!, kept[0], kept[1]) <= 0) kept.shift();
+    else break;
+  }
+  let first = 0;
+  for (let i = 1; i < kept.length; i++)
+    if (
+      kept[i].x < kept[first].x ||
+      (kept[i].x === kept[first].x && kept[i].y < kept[first].y)
+    )
+      first = i;
+  return hullShape([...kept.slice(first), ...kept.slice(0, first)]);
 }
 
 // Sample the same circular offsets as the canvas path only for contacting hulls.
@@ -283,6 +442,28 @@ export function regionExit(shape: RegionShape, dx: number, dy: number) {
   return Number.isFinite(t) ? t : 0;
 }
 
+function averageScores(
+  list: number[],
+  nodes: readonly MeshNode[],
+  hidden: Uint8Array,
+) {
+  let scored = 0;
+  let scores: number[] | undefined;
+  for (const i of list) {
+    if (hidden[i]) continue;
+    const values = nodes[i].data.scores;
+    if (values && values.length >= 3) {
+      scores ??= Array(values.length).fill(0);
+      if (scores.length !== values.length) continue;
+      scored++;
+      values.forEach((value, j) => {
+        scores![j] += Math.min(1, Math.max(0, value || 0));
+      });
+    }
+  }
+  return scores?.map((value) => value / scored);
+}
+
 export type Region = {
   groups: number[];
   shape: RegionShape;
@@ -318,10 +499,15 @@ export class CommunityRegions {
   private clusters: number[][] | null = null;
   private pairZoom = 0;
   private merged = new Map<number, { offsets: number[][]; region: Region }>();
+  private radars = new Map<number, number[] | undefined>();
+  private xs = new Float64Array(0);
+  private ys = new Float64Array(0);
+  private rs = new Float64Array(0);
 
   invalidate(topology = false) {
     this.regionGeometry = -1;
     this.shapes = [];
+    this.radars.clear();
     if (topology) {
       this.links = null;
       this.displayed = [];
@@ -395,42 +581,34 @@ export class CommunityRegions {
           this.regions.push(cached);
           return;
         }
-        const points: Point[] = [];
-        let count = 0,
-          scored = 0;
-        let scores: number[] | undefined;
+        if (this.xs.length < list.length) {
+          this.xs = new Float64Array(list.length);
+          this.ys = new Float64Array(list.length);
+          this.rs = new Float64Array(list.length);
+        }
+        let count = 0;
         for (const i of list) {
           this.lastX[i] = engine.x[i];
           this.lastY[i] = engine.y[i];
           if (hidden[i]) continue;
-          count++;
-          const x = engine.x[i],
-            y = engine.y[i],
-            r = radius[i];
-          points.push(
-            { x: x - r, y: y - r },
-            { x: x + r, y: y - r },
-            { x: x + r, y: y + r },
-            { x: x - r, y: y + r },
-          );
-          const values = radar ? nodes[i].data.scores : undefined;
-          if (values && values.length >= 3) {
-            scores ??= Array(values.length).fill(0);
-            if (scores.length !== values.length) continue;
-            scored++;
-            values.forEach((value, j) => {
-              scores![j] += Math.min(1, Math.max(0, value || 0));
-            });
-          }
+          this.xs[count] = engine.x[i];
+          this.ys[count] = engine.y[i];
+          this.rs[count++] = radius[i];
         }
         if (!count) return;
+        // Scores don't move with the songs, so each community averages them once.
+        if (!this.radars.has(g))
+          this.radars.set(
+            g,
+            radar ? averageScores(list, nodes, hidden) : undefined,
+          );
         const region = {
           groups: [g],
-          shape: regionShape(points),
+          shape: squaresShape(this.xs, this.ys, this.rs, count),
           count,
           x: engine.groupX[g] ?? 0,
           y: engine.groupY[g] ?? 0,
-          radar: scores?.map((value) => value / scored),
+          radar: this.radars.get(g),
         };
         this.shapes[g] = region;
         this.regions.push(region);

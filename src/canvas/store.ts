@@ -55,6 +55,16 @@ const reducedMotion = () =>
   typeof matchMedia === "function" &&
   matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+const sameIds = (
+  a: readonly { id: string }[],
+  b: readonly { id: string }[],
+) => {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i].id !== b[i].id) return false;
+  return true;
+};
+
 export class CanvasStore<N = unknown, E = unknown> {
   options: CanvasOptions<N, E>;
   container: HTMLElement | null = null;
@@ -64,6 +74,11 @@ export class CanvasStore<N = unknown, E = unknown> {
   private past: CanvasDocument<N, E>[] = [];
   private future: CanvasDocument<N, E>[] = [];
   private frame = 0;
+  private checkedSelection?: CanvasSelection;
+  private attached?: CanvasDocument<N, E> & {
+    leftRail?: string;
+    rightRail?: string;
+  };
 
   constructor(options: CanvasOptions<N, E> = {}) {
     this.options = options;
@@ -133,16 +148,25 @@ export class CanvasStore<N = unknown, E = unknown> {
   }
 
   private restore(document: CanvasDocument<N, E>) {
-    const nodeIds = new Set(document.nodes.map((n) => n.id));
-    const edgeIds = new Set(document.edges.map((e) => e.id));
     const { selection } = this.state;
-    this.set({
-      ...document,
-      selection: {
-        nodes: new Set([...selection.nodes].filter((id) => nodeIds.has(id))),
-        edges: new Set([...selection.edges].filter((id) => edgeIds.has(id))),
-      },
-    });
+    // Only a selection already pruned against the same ids is safe to reuse.
+    const keep = this.checkedSelection === selection;
+    const prune = (
+      ids: ReadonlySet<string>,
+      items: readonly { id: string }[],
+      previous: readonly { id: string }[],
+    ) => {
+      if (!ids.size || (keep && sameIds(items, previous))) return ids;
+      const available = new Set(items.map(({ id }) => id));
+      return new Set([...ids].filter((id) => available.has(id)));
+    };
+    const nodes = prune(selection.nodes, document.nodes, this.state.nodes);
+    const edges = prune(selection.edges, document.edges, this.state.edges);
+    this.checkedSelection =
+      nodes === selection.nodes && edges === selection.edges
+        ? selection
+        : { nodes, edges };
+    this.set({ ...document, selection: this.checkedSelection });
   }
 
   setDocument(
@@ -151,11 +175,25 @@ export class CanvasStore<N = unknown, E = unknown> {
   ) {
     const nodes = document.nodes ?? this.state.nodes;
     let edges = document.edges ?? this.state.edges;
-    if (document.nodes && edges.length) {
+    // Attachment depends on both document nodes and the current rails.
+    const checked = this.attached;
+    const leftRail = this.options.rails?.left?.id;
+    const rightRail = this.options.rails?.right?.id;
+    if (
+      document.nodes &&
+      edges.length &&
+      !(
+        checked?.edges === edges &&
+        checked.leftRail === leftRail &&
+        checked.rightRail === rightRail &&
+        sameIds(nodes, checked.nodes)
+      )
+    ) {
       const ids = new Set([...nodes.map((node) => node.id), ...this.railIds()]);
       const attached = (edge: CanvasEdge<E>) =>
         ids.has(edge.source) && ids.has(edge.target);
       if (!edges.every(attached)) edges = edges.filter(attached);
+      this.attached = { nodes, edges, leftRail, rightRail };
     }
     if (history) this.commit();
     this.restore({ nodes, edges });
