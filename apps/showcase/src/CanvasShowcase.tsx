@@ -1,12 +1,16 @@
 import { useState } from "react";
-import { Badge, Input } from "@nonanium/ui";
+import { Badge, Button, Input } from "@nonanium/ui";
 import {
   Canvas,
   CanvasControls,
   CanvasMinimap,
   CanvasNodeCard,
   CanvasPort,
+  traverseCanvas,
   useCanvas,
+  useCanvasDetail,
+  useCanvasSelector,
+  type CanvasDocument,
   type CanvasEdge,
   type CanvasNode,
 } from "@nonanium/ui/canvas";
@@ -169,6 +173,7 @@ export function CanvasShowcase() {
         box-select. Drag from an output port to an input to connect. Delete
         removes the selection, and Ctrl+Z / Ctrl+Shift+Z undo and redo.
       </p>
+      <FreeformGraph />
       <Canvas
         store={workflow}
         className="h-120 rounded-lg border"
@@ -197,5 +202,160 @@ export function CanvasShowcase() {
         <CanvasControls history={false} />
       </Canvas>
     </section>
+  );
+}
+
+type Station = { label: string; outputs: { id: string; label: string }[] };
+const stations: CanvasDocument<Station> = {
+  nodes: [
+    {
+      id: "A",
+      position: { x: 0, y: 0 },
+      data: {
+        label: "Export",
+        outputs: [
+          { id: "proof", label: "Proof" },
+          { id: "original", label: "Original" },
+        ],
+      },
+    },
+    {
+      id: "B",
+      position: { x: 340, y: 0 },
+      data: {
+        label: "Review",
+        outputs: [{ id: "return", label: "Return for edits" }],
+      },
+    },
+  ],
+  edges: [
+    {
+      id: "proof",
+      source: "A",
+      sourcePort: "proof",
+      target: "B",
+      targetPort: "in",
+    },
+    {
+      id: "original",
+      source: "A",
+      sourcePort: "original",
+      target: "B",
+      targetPort: "in",
+    },
+    {
+      id: "return",
+      source: "B",
+      sourcePort: "return",
+      target: "A",
+      targetPort: "in",
+    },
+  ],
+};
+
+function StationCard({ node }: { node: CanvasNode<Station> }) {
+  const detailed = useCanvasDetail(0.75);
+  const exporting = node.id === "A";
+  return (
+    <CanvasNodeCard className="w-48 p-0">
+      <div className="flex items-center gap-2 px-3 py-2 font-medium">
+        <Badge variant="secondary">{node.id}</Badge>
+        {node.data.label}
+        <CanvasPort id="in" type="target" side={exporting ? "top" : "left"} />
+      </div>
+      {node.data.outputs.map(({ id, label }, i) => (
+        <div
+          key={id}
+          className={`border-t px-4 py-1.5 text-sm text-muted-foreground ${exporting ? "relative text-right" : ""}`}
+        >
+          {detailed ? label : `Output ${i + 1}`}
+          <CanvasPort
+            id={id}
+            type="source"
+            side={exporting ? "right" : "top"}
+            title={label}
+          />
+        </div>
+      ))}
+    </CanvasNodeCard>
+  );
+}
+
+function FreeformGraph() {
+  const store = useCanvas<Station>(stations);
+  const selection = useCanvasSelector((s) => s.selection, store);
+  const nodes = useCanvasSelector((s) => s.nodes, store);
+  const edges = useCanvasSelector((s) => s.edges, store);
+  const a = nodes.find((n) => n.id === "A");
+  const upstream = traverseCanvas({ nodes, edges }, selection.nodes, {
+    maxDepth: 4,
+  });
+  const wrapped = a?.data.outputs[0].label !== "Proof";
+  function edit(outputs: Station["outputs"]) {
+    if (a) store.updateNode(a.id, { ...a, data: { ...a.data, outputs } });
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="mr-auto font-medium">Free-form graph</h3>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!a}
+          onClick={() => {
+            if (!a) return;
+            const n = a.data.outputs.length + 1;
+            edit([
+              ...a.data.outputs,
+              { id: `copy-${n}`, label: `Copy ${n - 2}` },
+            ]);
+          }}
+        >
+          Add output
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!a}
+          onClick={() => {
+            if (a)
+              edit(
+                a.data.outputs.map((output) =>
+                  output.id !== "proof"
+                    ? output
+                    : {
+                        ...output,
+                        label: wrapped
+                          ? "Proof"
+                          : "Proof with crop marks and color calibration bars",
+                      },
+                ),
+              );
+          }}
+        >
+          {wrapped && a ? "Shorten label" : "Wrap label"}
+        </Button>
+      </div>
+      <Canvas
+        store={store}
+        className="h-112 rounded-lg border"
+        fitViewOnMount
+        edgeArrows
+        renderNode={(node) => <StationCard node={node} />}
+        edgeStyle={(edge) =>
+          edge.source === "B" ? { dash: "5 4" } : undefined
+        }
+      >
+        <CanvasControls />
+        <div
+          data-canvas-overlay=""
+          className="absolute right-4 bottom-4 text-xs text-muted-foreground"
+        >
+          {selection.nodes.size
+            ? `Upstream of ${[...selection.nodes].join(", ")}: ${[...upstream].filter((id) => !selection.nodes.has(id)).join(", ") || "none"}`
+            : "Select a card to see upstream nodes"}
+        </div>
+      </Canvas>
+    </div>
   );
 }

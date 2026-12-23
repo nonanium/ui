@@ -125,6 +125,7 @@ export function Canvas<N, E>({
   const gesture = useRef<Gesture | null>(null);
   const pointers = useRef(new Map<number, Point & { type: string }>());
   const spaceHeld = useRef(false);
+  const nudges = useRef(new Set<string>());
   const wheelModeRef = useRef(wheelMode);
   const connecting = useCanvasSelector((s) => s.connection !== null, store);
 
@@ -431,12 +432,15 @@ export function Canvas<N, E>({
       return;
     }
 
-    if (!current.moved) {
-      current.moved = true;
-      store.commit();
-    }
     const { zoom } = store.getState().viewport;
-    store.moveNodes(current.origins, { x: dx / zoom, y: dy / zoom });
+    if (
+      store.moveNodes(
+        current.origins,
+        { x: dx / zoom, y: dy / zoom },
+        { history: !current.moved },
+      )
+    )
+      current.moved = true;
   };
 
   const finish = (
@@ -470,7 +474,13 @@ export function Canvas<N, E>({
         portElement?.closest<HTMLElement>("[data-canvas-node]")?.dataset
           .canvasNode;
       const type = portElement?.dataset.portType as PortType | undefined;
-      if (!pending || !portElement || !nodeId || !type || type === pending.type)
+      if (
+        !pending ||
+        !portElement ||
+        nodeId === undefined ||
+        !type ||
+        type === pending.type
+      )
         return;
 
       const here = { node: pending.node, port: pending.port };
@@ -527,13 +537,18 @@ export function Canvas<N, E>({
     else if (event.shiftKey && (key === "!" || event.code === "Digit1"))
       store.fitView({ animate: true });
     else if (arrows[key] && state.selection.nodes.size) {
-      if (!event.repeat) store.commit();
       const origins = new Map(
         state.nodes
           .filter((n) => state.selection.nodes.has(n.id))
           .map((n) => [n.id, n.position]),
       );
-      store.moveNodes(origins, arrows[key]);
+      if (!event.repeat) nudges.current.delete(key);
+      if (
+        store.moveNodes(origins, arrows[key], {
+          history: !nudges.current.has(key),
+        })
+      )
+        nudges.current.add(key);
     } else return;
     event.preventDefault();
   };
@@ -570,10 +585,12 @@ export function Canvas<N, E>({
         onKeyDown={handleKeyDown}
         onKeyUp={(event) => {
           if (event.key === " ") spaceHeld.current = false;
+          nudges.current.delete(event.key.toLowerCase());
           onKeyUp?.(event);
         }}
         onBlur={(event) => {
           spaceHeld.current = false;
+          nudges.current.clear();
           onBlur?.(event);
         }}
         {...rest}
@@ -744,7 +761,7 @@ const NodeView = memo(function NodeView({
     if (!element) return;
     const { zoom } = store.getState().viewport;
     const box = element.getBoundingClientRect();
-    const ports: Record<string, MeasuredPort> = {};
+    const ports: Record<string, MeasuredPort> = Object.create(null);
     for (const port of element.querySelectorAll<HTMLElement>(
       "[data-canvas-port]",
     )) {
@@ -783,6 +800,7 @@ const NodeView = memo(function NodeView({
     mutations.observe(element, {
       subtree: true,
       childList: true,
+      characterData: true,
       attributes: true,
       attributeFilter: [
         "class",
@@ -922,7 +940,7 @@ function endpoint(
   const node = nodes.get(nodeId);
   if (!node) return null;
   const dimensions = measured[nodeId];
-  const port = portId ? dimensions?.ports[portId] : undefined;
+  const port = portId !== undefined ? dimensions?.ports[portId] : undefined;
   if (port) {
     const point = { x: node.position.x + port.x, y: node.position.y + port.y };
     // Long ports (a whole node side) slide the anchor towards the other end.
@@ -1040,7 +1058,7 @@ const EdgesLayer = memo(function EdgesLayer({
     // Keep the arrow tip clear of the target port dot.
     if (
       edgeArrows &&
-      edge.targetPort &&
+      edge.targetPort !== undefined &&
       measured[edge.target]?.ports[edge.targetPort]
     ) {
       const v = sideVector[to.side];

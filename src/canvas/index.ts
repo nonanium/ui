@@ -13,6 +13,7 @@ export { CanvasMinimap, type CanvasMinimapProps } from "./minimap.js";
 export {
   CanvasStore,
   useCanvas,
+  useCanvasDetail,
   useCanvasSelector,
   useCanvasStore,
   type CanvasOptions,
@@ -25,6 +26,7 @@ export {
   zoomAround,
 } from "./geometry.js";
 export type * from "./types.js";
+export { traverseCanvas } from "./traverse.js";
 export {
   defaultMeshLayout,
   isMeshConnector,

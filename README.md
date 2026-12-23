@@ -3,3 +3,12 @@
 ```sh
 pnpm install https://github.com/nonanium/ui/releases/latest/download/nonanium-ui.tgz
 ```
+
+## Free-form graphs
+
+Use `Canvas` from `@nonanium/ui/canvas` for graphs that don't compile. See the [interactive example](apps/showcase/src/CanvasShowcase.tsx). Route keeps its own typed connections and cycle checks.
+
+- Initialize `useCanvas({ nodes, edges, onBeforeChange, onChange, onSelectionChange })` once. Use `store.setDocument` for later replacements and `store.updateNode` for individual edits. Return `false` from `onBeforeChange` to veto a proposed document, including undo or redo. `onChange` receives accepted documents. Treat snapshots as immutable.
+- Supply `renderNode(node, { selected })`. Omit fixed dimensions and place `CanvasPort` inside each labelled row. Keep port IDs unique within the node and stable across renames. The default connector compares both node and port IDs at each end. It allows return paths but rejects exact duplicates and self-loops.
+- Call `useCanvasDetail(0.75)` inside a card component to switch detail at 75% zoom. Keep ports mounted in both views. Add `CanvasControls`, `CanvasMinimap`, or custom `data-canvas-overlay` children as needed.
+- `traverseCanvas(store.getState(), selection.nodes, { maxDepth: 3 })` returns the roots and upstream node IDs within three hops, visiting each node once. Use `direction: "downstream"` to follow outgoing links. Pass the result to `store.fitView({ nodes })` to frame it without changing the document.

@@ -44,6 +44,9 @@ export type CanvasOptions<N = unknown, E = unknown> = {
   ) => boolean;
   // Return null to reject the connection.
   createEdge?: (connection: CanvasConnection) => CanvasEdge<E> | null;
+  // Reject a proposed edit before applying it or advancing history.
+  onBeforeChange?: (document: CanvasDocument<N, E>) => boolean;
+  onSelectionChange?: (selection: CanvasSelection) => void;
   onChange?: (document: CanvasDocument<N, E>) => void;
 };
 
@@ -88,7 +91,7 @@ export class CanvasStore<N = unknown, E = unknown> {
       viewport: options.viewport ?? { x: 0, y: 0, zoom: 1 },
       size: { width: 0, height: 0 },
       selection: emptySelection,
-      measured: {},
+      measured: Object.create(null),
       marquee: null,
       connection: null,
       dragging: new Set(),
@@ -121,28 +124,36 @@ export class CanvasStore<N = unknown, E = unknown> {
         edges: this.state.edges,
       });
     }
+    if (previous.selection !== this.state.selection)
+      this.options.onSelectionChange?.(this.state.selection);
     for (const listener of this.listeners) listener();
   }
 
-  // Snapshot the document so the next change can be undone in one step.
-  commit() {
+  private checkpoint() {
     this.past.push({ nodes: this.state.nodes, edges: this.state.edges });
     const limit = this.options.historyLimit ?? 100;
     if (this.past.length > limit) this.past.splice(0, this.past.length - limit);
     this.future = [];
+  }
+
+  // Snapshot the document so the next change can be undone in one step.
+  commit() {
+    this.checkpoint();
     this.set({});
   }
 
   undo() {
-    const previous = this.past.pop();
-    if (!previous) return;
+    const previous = this.past.at(-1);
+    if (!previous || this.options.onBeforeChange?.(previous) === false) return;
+    this.past.pop();
     this.future.push({ nodes: this.state.nodes, edges: this.state.edges });
     this.restore(previous);
   }
 
   redo() {
-    const next = this.future.pop();
-    if (!next) return;
+    const next = this.future.at(-1);
+    if (!next || this.options.onBeforeChange?.(next) === false) return;
+    this.future.pop();
     this.past.push({ nodes: this.state.nodes, edges: this.state.edges });
     this.restore(next);
   }
@@ -158,7 +169,8 @@ export class CanvasStore<N = unknown, E = unknown> {
     ) => {
       if (!ids.size || (keep && sameIds(items, previous))) return ids;
       const available = new Set(items.map(({ id }) => id));
-      return new Set([...ids].filter((id) => available.has(id)));
+      const remaining = [...ids].filter((id) => available.has(id));
+      return remaining.length === ids.size ? ids : new Set(remaining);
     };
     const nodes = prune(selection.nodes, document.nodes, this.state.nodes);
     const edges = prune(selection.edges, document.edges, this.state.edges);
@@ -169,7 +181,11 @@ export class CanvasStore<N = unknown, E = unknown> {
     this.set({ ...document, selection: this.checkedSelection });
   }
 
-  setDocument(
+  setDocument(document: Partial<CanvasDocument<N, E>>, mutation?: Mutation) {
+    this.applyDocument(document, mutation);
+  }
+
+  private applyDocument(
     document: Partial<CanvasDocument<N, E>>,
     { history = true }: Mutation = {},
   ) {
@@ -195,8 +211,11 @@ export class CanvasStore<N = unknown, E = unknown> {
       if (!edges.every(attached)) edges = edges.filter(attached);
       this.attached = { nodes, edges, leftRail, rightRail };
     }
-    if (history) this.commit();
-    this.restore({ nodes, edges });
+    const next = { nodes, edges };
+    if (this.options.onBeforeChange?.(next) === false) return false;
+    if (history) this.checkpoint();
+    this.restore(next);
+    return true;
   }
 
   setNodes(nodes: Updater<CanvasNode<N>[]>, mutation?: Mutation) {
@@ -268,17 +287,25 @@ export class CanvasStore<N = unknown, E = unknown> {
     delta: Point,
     { history = false }: Mutation = {},
   ) {
-    if (history) this.commit();
+    let changed = false;
     const nodes = this.state.nodes.map((node) => {
       const origin = origins.get(node.id);
-      return origin
-        ? {
-            ...node,
-            position: { x: origin.x + delta.x, y: origin.y + delta.y },
-          }
-        : node;
+      if (!origin) return node;
+      const position = { x: origin.x + delta.x, y: origin.y + delta.y };
+      if (position.x === node.position.x && position.y === node.position.y)
+        return node;
+      changed = true;
+      return { ...node, position };
     });
+    if (!changed) return false;
+    if (
+      this.options.onBeforeChange?.({ nodes, edges: this.state.edges }) ===
+      false
+    )
+      return false;
+    if (history) this.checkpoint();
     this.set({ nodes });
+    return true;
   }
 
   railIds() {
@@ -314,14 +341,26 @@ export class CanvasStore<N = unknown, E = unknown> {
 
   connect(connection: CanvasConnection) {
     if (!this.isValidConnection(connection)) return null;
-    const edge = this.options.createEdge
-      ? this.options.createEdge(connection)
-      : {
-          ...connection,
-          id: `${connection.source}:${connection.sourcePort ?? ""}->${connection.target}:${connection.targetPort ?? ""}`,
-        };
-    if (edge) this.addEdges([edge]);
-    return edge;
+    const { edges } = this.state;
+    let edge: CanvasEdge<E> | null;
+    if (this.options.createEdge) {
+      edge = this.options.createEdge(connection);
+      if (!edge) return null;
+      const { id } = edge;
+      if (edges.some((existing) => existing.id === id)) return null;
+    } else {
+      const base = JSON.stringify([
+        connection.source,
+        connection.sourcePort,
+        connection.target,
+        connection.targetPort,
+      ]);
+      const ids = new Set(edges.map(({ id }) => id));
+      let id = base;
+      for (let suffix = 1; ids.has(id); suffix++) id = `${base}:${suffix}`;
+      edge = { ...connection, id };
+    }
+    return this.applyDocument({ edges: [...edges, edge] }) ? edge : null;
   }
 
   select(
@@ -333,20 +372,21 @@ export class CanvasStore<N = unknown, E = unknown> {
       base: ReadonlySet<string>,
       ids: ReadonlySet<string> = new Set(),
     ) => {
-      if (mode === "replace") return new Set(ids);
-      const next = new Set(base);
-      for (const id of ids) {
-        if (mode === "toggle" && next.has(id)) next.delete(id);
-        else next.add(id);
+      const next = mode === "replace" ? new Set(ids) : new Set(base);
+      if (mode !== "replace") {
+        for (const id of ids) {
+          if (mode === "toggle" && next.has(id)) next.delete(id);
+          else next.add(id);
+        }
       }
-      return next;
+      return next.size === base.size && [...next].every((id) => base.has(id))
+        ? base
+        : next;
     };
-    this.set({
-      selection: {
-        nodes: combine(current.nodes, selection.nodes),
-        edges: combine(current.edges, selection.edges),
-      },
-    });
+    const nodes = combine(current.nodes, selection.nodes);
+    const edges = combine(current.edges, selection.edges);
+    if (nodes !== current.nodes || edges !== current.edges)
+      this.set({ selection: { nodes, edges } });
   }
 
   clearSelection() {
@@ -471,7 +511,10 @@ export class CanvasStore<N = unknown, E = unknown> {
     )
       return;
     if (!measured && !current) return;
-    const next = { ...this.state.measured };
+    const next: Record<string, MeasuredNode> = Object.assign(
+      Object.create(null),
+      this.state.measured,
+    );
     if (measured) next[id] = measured;
     else delete next[id];
     this.set({ measured: next });
@@ -499,6 +542,11 @@ export function useCanvas<N = unknown, E = unknown>(
     store.options = options;
   });
   return store;
+}
+
+// Only re-render when crossing the detail threshold, not on every zoom frame.
+export function useCanvasDetail(minZoom: number) {
+  return useCanvasSelector((state) => state.viewport.zoom >= minZoom);
 }
 
 export const CanvasContext = createContext<CanvasStore<any, any> | null>(null);
