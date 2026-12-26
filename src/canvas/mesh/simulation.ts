@@ -47,7 +47,8 @@ export type MeshEdgeData = {
   ranking?: number;
   // 0..1 evidence coverage; below 0.55 the edge draws as weak.
   coverage?: number;
-  kind?: "mutual" | "backbone";
+  // "closest" hangs a lone source just outside the community of its target, like a hair.
+  kind?: "mutual" | "backbone" | "closest";
   // Drawn, but ignored by the layout.
   learned?: boolean;
   // False keeps the edge in the layout without drawing it.
@@ -75,7 +76,7 @@ export const meshWeight = (data?: MeshEdgeData) =>
 export const isMeshConnector = (
   data: MeshEdgeData | undefined,
   betweenGroups: boolean,
-) => data?.kind === "backbone" || betweenGroups;
+) => data?.kind === "backbone" || data?.kind === "closest" || betweenGroups;
 
 export function meshLinkDistance(
   data: MeshEdgeData | undefined,

@@ -671,7 +671,10 @@ export class MeshView {
         ? detectMeshCommunities(
             nodes.length,
             edges.flatMap((e, k) =>
-              this.es[k] < 0 || this.et[k] < 0 || e.data?.learned
+              this.es[k] < 0 ||
+              this.et[k] < 0 ||
+              e.data?.learned ||
+              e.data?.kind === "closest"
                 ? []
                 : [
                     {
@@ -904,7 +907,11 @@ export class MeshView {
       lsim: Float64Array.from(links, (k) => meshSimilarity(edges[k].data)),
       lrank: Float64Array.from(links, (k) => meshRanking(edges[k].data)),
       lback: Uint8Array.from(links, (k) =>
-        edges[k].data?.kind === "backbone" ? 1 : 0,
+        edges[k].data?.kind === "closest"
+          ? 2
+          : edges[k].data?.kind === "backbone"
+            ? 1
+            : 0,
       ),
       layout: options.layout,
       communities: options.communities,
@@ -951,8 +958,7 @@ export class MeshView {
         previous.target !== edge.target ||
         meshRanking(previous.data) !== meshRanking(edge.data) ||
         meshSimilarity(previous.data) !== meshSimilarity(edge.data) ||
-        (previous.data?.kind === "backbone") !==
-          (edge.data?.kind === "backbone")
+        (previous.data?.kind ?? "mutual") !== (edge.data?.kind ?? "mutual")
       )
         return false;
     }
@@ -1821,17 +1827,28 @@ export class MeshView {
         !(highlight[a] && highlight[b])
       )
         alpha = Math.min(alpha, 0.25);
-      // Pack half-pixel widths, four colours and opacity in five-percent steps.
+      const dashed = data?.kind === "closest";
+      if (dashed && color === 2) color = 0;
+      // Pack half-pixel widths, dashes, four colours and opacity in five-percent steps.
       const key =
-        Math.round(width * 2) * 128 + color * 32 + Math.round(alpha * 20);
+        Math.round(width * 2) * 256 +
+        (dashed ? 128 : 0) +
+        color * 32 +
+        Math.round(alpha * 20);
       const batch = (edgeBatches[key] ??= []);
       if (!batch.length) edgeOrder.push(key);
       batch.push(x[a], y[a], x[b], y[b]);
     }
+    let dashed = false;
     for (const key of edgeOrder) {
       const coords = edgeBatches[key];
       ctx.strokeStyle = colors.get(edgeColors[(key >> 5) & 3]);
-      ctx.lineWidth = Math.max((key >> 7) / 2, 0.6 / zoom);
+      const width = Math.max((key >> 8) / 2, 0.6 / zoom);
+      ctx.lineWidth = width;
+      const nextDash = (key & 128) !== 0;
+      if (dashed || nextDash)
+        ctx.setLineDash(nextDash ? [width * 1.5, width * 2.5] : []);
+      dashed = nextDash;
       ctx.globalAlpha = (key & 31) / 20;
       ctx.beginPath();
       for (let p = 0; p < coords.length; p += 4) {
@@ -1840,6 +1857,7 @@ export class MeshView {
       }
       ctx.stroke();
     }
+    if (dashed) ctx.setLineDash([]);
 
     ctx.globalAlpha = 1;
     if (frame) this.drawOverlay("under", frame);
@@ -2349,6 +2367,13 @@ export class MeshView {
     ctx.globalAlpha = 0.45;
     ctx.fillStyle = colors.get(mutedNode);
     if (this.communities.loose) ctx.fill(this.communities.loose);
+    if (this.communities.hairs) {
+      ctx.strokeStyle = ctx.fillStyle;
+      ctx.lineWidth = 1 / zoom;
+      ctx.setLineDash([2 / zoom, 3 / zoom]);
+      ctx.stroke(this.communities.hairs);
+      ctx.setLineDash([]);
+    }
     ctx.globalAlpha = 1;
     this.drawRegionLinks(zoom, false);
     this.drawRegions(

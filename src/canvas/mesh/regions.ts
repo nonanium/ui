@@ -490,6 +490,8 @@ type RegionInput = {
 export class CommunityRegions {
   links: RegionLink[] | null = null;
   loose: Path2D | null = null;
+  // Lines from lone songs to their closest match, for the overview.
+  hairs: Path2D | null = null;
   displayed: RegionFrame[] = [];
   private regionGeometry = -1;
   private regions: Region[] = [];
@@ -624,6 +626,17 @@ export class CommunityRegions {
             this.loose!.moveTo(x + r, y);
             this.loose!.arc(x, y, r, 0, Math.PI * 2);
           }
+        });
+      this.hairs = null;
+      if (overview)
+        edges.forEach(({ data }, k) => {
+          const a = es[k],
+            b = et[k];
+          if (data?.kind !== "closest" || data.shown === false) return;
+          if (a < 0 || b < 0 || hidden[a] || hidden[b]) return;
+          const path = (this.hairs ??= new Path2D());
+          path.moveTo(engine.x[a], engine.y[a]);
+          path.lineTo(engine.x[b], engine.y[b]);
         });
     }
     const displayed = this.regions.map<RegionFrame>((region) => ({

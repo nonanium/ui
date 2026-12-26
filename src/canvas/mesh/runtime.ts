@@ -70,6 +70,16 @@ export function meshRuntime(
     geometry: number;
     localLinks: number[];
     tether: Int32Array;
+    // The song each lone song hangs from like a hair, or -1; hairs follow it and push nothing.
+    parent: Int32Array;
+    // Hairs, parents first.
+    hairs: number[];
+    // The community at the root of each hair, or -1.
+    host: Int32Array;
+    // The host's border side each hair stands on, or -1 before it is placed.
+    side: Int8Array;
+    // 0..1 per hair; the weaker its match, the longer it is.
+    slack: Float64Array;
     alpha: number;
     alphaTarget: number;
     // Skeleton nodes stand in for nearby songs, so they only collide with other communities.
@@ -150,6 +160,11 @@ export function meshRuntime(
       geometry: 0,
       localLinks: [],
       tether: new Int32Array(n).fill(-1),
+      parent: new Int32Array(n).fill(-1),
+      hairs: [],
+      host: new Int32Array(n).fill(-1),
+      side: new Int8Array(n).fill(-1),
+      slack: new Float64Array(n),
       alpha: 0,
       alphaTarget: 0,
     };
@@ -165,6 +180,7 @@ export function meshRuntime(
     for (let k = 0; k < m; k++) {
       const a = ls[k];
       const b = lt[k];
+      if (s.communities && s.lback[k] === 2) continue;
       count[a]++;
       count[b]++;
       connector[k] =
@@ -178,19 +194,24 @@ export function meshRuntime(
     s.lstr = new Float64Array(m);
     s.localLinks = [];
     s.tether.fill(-1);
+    const strand = new Int32Array(n).fill(-1);
     s.lbias = new Float64Array(m);
     for (let k = 0; k < m; k++) {
       const a = ls[k];
       const b = lt[k];
       const between = s.communities && s.group[a] !== s.group[b];
-      if (!between || (s.group[a] >= 0 && s.group[b] >= 0))
-        s.localLinks.push(k);
-      else {
-        const lone = s.group[a] < 0 ? a : s.group[b] < 0 ? b : -1;
+      if (s.communities && s.lback[k] === 2) {
         if (
-          lone >= 0 &&
-          (s.tether[lone] < 0 || s.lrank[s.tether[lone]] < s.lrank[k])
+          s.group[a] < 0 &&
+          (strand[a] < 0 || s.lrank[strand[a]] < s.lrank[k])
         )
+          strand[a] = k;
+        continue;
+      } else if (!between || (s.group[a] >= 0 && s.group[b] >= 0)) {
+        s.localLinks.push(k);
+      } else {
+        const lone = s.group[a] < 0 ? a : b;
+        if (s.tether[lone] < 0 || s.lrank[s.tether[lone]] < s.lrank[k])
           s.tether[lone] = k;
       }
       const bridge =
@@ -238,6 +259,39 @@ export function meshRuntime(
     }
     s.adjStart = start;
     s.adj = adj;
+    growHairs(s, strand);
+  }
+
+  // Roots each lone song's chain of links in a community, cutting loops.
+  function growHairs(s: State, strand: Int32Array) {
+    s.parent.fill(-1);
+    s.host.fill(-1);
+    s.hairs = [];
+    // 0 is unvisited, 1 on the current chain, 2 done.
+    const seen = new Uint8Array(s.n);
+    for (let i = 0; i < s.n; i++) {
+      const chain: number[] = [];
+      let at = i;
+      while (!seen[at] && strand[at] >= 0) {
+        seen[at] = 1;
+        chain.push(at);
+        const k = strand[at];
+        at = s.ls[k] === at ? s.lt[k] : s.ls[k];
+      }
+      // A chain that closes a loop leaves one of its songs free.
+      const free = seen[at] === 1 ? at : -1;
+      while (chain.length) {
+        const hair = chain.pop()!;
+        seen[hair] = 2;
+        if (hair === free) continue;
+        const k = strand[hair];
+        const parent = s.ls[k] === hair ? s.lt[k] : s.ls[k];
+        s.parent[hair] = parent;
+        s.host[hair] = s.group[parent] >= 0 ? s.group[parent] : s.host[parent];
+        s.slack[hair] = 1 - s.lsim[k];
+        s.hairs.push(hair);
+      }
+    }
   }
 
   // Barnes-Hut quadtrees, stored in flat arrays and reused between ticks.
@@ -336,7 +390,7 @@ export function meshRuntime(
       top = Infinity,
       bottom = -Infinity;
     for (let i = 0; i < s.n; i++) {
-      if (!s.active[i]) continue;
+      if (!s.active[i] || s.parent[i] >= 0) continue;
       left = Math.min(left, s.x[i]);
       right = Math.max(right, s.x[i]);
       top = Math.min(top, s.y[i]);
@@ -402,6 +456,7 @@ export function meshRuntime(
     for (let i = 0; i < n; i++) {
       const xi = x[i],
         yi = y[i];
+      if (s.parent[i] >= 0) continue;
       if (xi < minX || xi > maxX || yi < minY || yi > maxY) continue;
       const g = slotOf(i);
       slotStart[g + 1]++;
@@ -421,6 +476,7 @@ export function meshRuntime(
       slotY = new Float64Array(n);
     }
     for (let i = n - 1; i >= 0; i--) {
+      if (s.parent[i] >= 0) continue;
       if (x[i] < minX || x[i] > maxX || y[i] < minY || y[i] > maxY) continue;
       const k = --slotStart[slotOf(i) + 1];
       slotIndex[k] = i;
@@ -769,11 +825,12 @@ export function meshRuntime(
       bottom = -Infinity;
     for (let i = 0; i < n; i++) {
       if (
-        bounds &&
-        (x[i] < bounds.left - cell ||
-          x[i] > bounds.right + cell ||
-          y[i] < bounds.top - cell ||
-          y[i] > bounds.bottom + cell)
+        s.parent[i] >= 0 ||
+        (bounds &&
+          (x[i] < bounds.left - cell ||
+            x[i] > bounds.right + cell ||
+            y[i] < bounds.top - cell ||
+            y[i] > bounds.bottom + cell))
       ) {
         cellKeys[i] = -1;
         continue;
@@ -1173,7 +1230,7 @@ export function meshRuntime(
     const recovery = grip?.released ? 1 - releaseTicks / RELEASE_TICKS : 1;
     const gravity = 0.035 * layout.gravity * s.gravityScale * alpha;
     for (let i = 0; i < n; i++) {
-      if ((active && !active[i]) || pinned[i] || hold[i]) {
+      if ((active && !active[i]) || pinned[i] || hold[i] || s.parent[i] >= 0) {
         vx[i] = 0;
         vy[i] = 0;
         continue;
@@ -1272,7 +1329,283 @@ export function meshRuntime(
       for (let pass = 0; pass < 4; pass++)
         if (!pressBorders(s, pass === 0)) break;
     }
+    if (!s.skeleton) holdHairs(s);
     s.dirty = true;
+  }
+
+  // Outline directions; a border is the farthest reach of a community along each.
+  const SIDES = 16;
+  const sideX = Float64Array.from({ length: SIDES }, (_, d) =>
+    Math.cos((d / SIDES) * Math.PI * 2),
+  );
+  const sideY = Float64Array.from({ length: SIDES }, (_, d) =>
+    Math.sin((d / SIDES) * Math.PI * 2),
+  );
+  const HAIR_CLEARANCE = 3;
+  let borders = new Float64Array(0);
+  let borderBox = new Float64Array(0);
+
+  function measureBorders(s: State) {
+    const count = s.bodies.length;
+    if (borders.length < count * SIDES) {
+      borders = new Float64Array(count * SIDES);
+      borderBox = new Float64Array(count * 4);
+    }
+    borders.fill(-Infinity);
+    for (let g = 0; g < count; g++) {
+      let left = Infinity,
+        right = -Infinity,
+        top = Infinity,
+        bottom = -Infinity;
+      for (const i of s.bodies[g].members) {
+        const x = s.x[i],
+          y = s.y[i],
+          r = s.radius[i];
+        left = Math.min(left, x - r);
+        right = Math.max(right, x + r);
+        top = Math.min(top, y - r);
+        bottom = Math.max(bottom, y + r);
+        for (let d = 0; d < SIDES; d++) {
+          // Outlines wrap the square around each song.
+          const reach =
+            x * sideX[d] +
+            y * sideY[d] +
+            r * (Math.abs(sideX[d]) + Math.abs(sideY[d])) +
+            outlinePadding;
+          if (reach > borders[g * SIDES + d]) borders[g * SIDES + d] = reach;
+        }
+      }
+      borderBox[g * 4] = left - outlinePadding;
+      borderBox[g * 4 + 1] = right + outlinePadding;
+      borderBox[g * 4 + 2] = top - outlinePadding;
+      borderBox[g * 4 + 3] = bottom + outlinePadding;
+    }
+  }
+
+  // Distance past the border along side `d`; negative inside it.
+  const beyond = (g: number, d: number, x: number, y: number) =>
+    x * sideX[d] + y * sideY[d] - borders[g * SIDES + d];
+
+  function nearestSide(g: number, x: number, y: number) {
+    let best = 0;
+    for (let d = 1; d < SIDES; d++)
+      if (beyond(g, d, x, y) > beyond(g, best, x, y)) best = d;
+    return best;
+  }
+
+  // The support polygon encloses the drawn outline, even where clipping bends it inwards.
+  function keepOut(s: State, i: number) {
+    const clearance = s.radius[i] + HAIR_CLEARANCE;
+    const depth = (g: number) => {
+      const b = g * 4;
+      if (
+        s.x[i] <= borderBox[b] - clearance ||
+        s.x[i] >= borderBox[b + 1] + clearance ||
+        s.y[i] <= borderBox[b + 2] - clearance ||
+        s.y[i] >= borderBox[b + 3] + clearance
+      )
+        return 0;
+      return (
+        clearance - beyond(g, nearestSide(g, s.x[i], s.y[i]), s.x[i], s.y[i])
+      );
+    };
+    const host = s.host[i];
+    for (let g = 0; g < s.bodies.length; g++) {
+      const push = depth(g);
+      if (push <= 1e-6) continue;
+      const side = nearestSide(g, s.x[i], s.y[i]);
+      s.x[i] += sideX[side] * push;
+      s.y[i] += sideY[side] * push;
+      // A projection may enter an earlier outline. Escape the union along a cardinal ray.
+      let previous = 0;
+      while (previous < g && depth(previous) <= 1e-6) previous++;
+      if (previous < g) {
+        const d = nearestSide(host >= 0 ? host : g, s.x[i], s.y[i]);
+        const horizontal = Math.abs(sideX[d]) >= Math.abs(sideY[d]);
+        const sign = Math.sign(horizontal ? sideX[d] : sideY[d]);
+        const cross = horizontal ? s.y[i] : s.x[i];
+        const axis = horizontal ? s.x : s.y;
+        let at = axis[i] * sign;
+        const spans: [number, number][] = [];
+        for (let k = 0; k < s.bodies.length; k++) {
+          const b = k * 4;
+          const across = b + (horizontal ? 2 : 0);
+          if (
+            cross <= borderBox[across] - clearance ||
+            cross >= borderBox[across + 1] + clearance
+          )
+            continue;
+          const along = b + (horizontal ? 0 : 2);
+          const start =
+            borderBox[along + (sign < 0 ? 1 : 0)] * sign - clearance;
+          const end = borderBox[along + (sign < 0 ? 0 : 1)] * sign + clearance;
+          if (end > at) spans.push([start, end]);
+        }
+        spans.sort((a, b) => a[0] - b[0]);
+        for (const [start, end] of spans) {
+          if (start >= at) break;
+          at = Math.max(at, end);
+        }
+        axis[i] = at * sign;
+        return;
+      }
+    }
+  }
+
+  function constrainHairs(s: State) {
+    if (!s.hairs.length) return;
+    measureBorders(s);
+    for (const i of s.hairs) if (!s.pinned[i] && !s.hold[i]) keepOut(s, i);
+  }
+
+  // Where a hair is drawn to: outside the border nearest its match, or outward from the hair before it.
+  function hairTarget(s: State, i: number, walk: boolean) {
+    const j = s.parent[i],
+      host = s.host[i];
+    const px = s.x[j],
+      py = s.y[j];
+    const length =
+      s.radius[i] + s.layout.nodeSpacing * (0.3 + 0.7 * s.slack[i]);
+    if (host < 0) {
+      const dx = s.x[i] - px,
+        dy = s.y[i] - py;
+      const distance = Math.hypot(dx, dy);
+      const reach = length + s.radius[j];
+      const angle = i * GOLDEN;
+      return {
+        x: px + (distance ? dx / distance : Math.cos(angle)) * reach,
+        y: py + (distance ? dy / distance : Math.sin(angle)) * reach,
+      };
+    }
+    if (s.group[j] < 0) {
+      const d = (s.side[i] = nearestSide(host, px, py));
+      const reach = length + s.radius[j];
+      return { x: px + sideX[d] * reach, y: py + sideY[d] * reach };
+    }
+    // Keep the current side unless another is clearly nearer, so hairs don't swap sides as songs shift.
+    let d = nearestSide(host, px, py);
+    const old = s.side[i];
+    if (old >= 0 && beyond(host, d, px, py) - beyond(host, old, px, py) < 24)
+      d = old;
+    s.side[i] = d;
+    if (walk) {
+      // Walk around the border instead of pressing against its far side.
+      const at = nearestSide(host, s.x[i], s.y[i]);
+      const turn = ((d - at + SIDES * 1.5) % SIDES) - SIDES / 2;
+      if (Math.abs(turn) > 2) {
+        const next = (at + Math.sign(turn) * 2 + SIDES) % SIDES;
+        const b = host * 4;
+        const cx = (borderBox[b] + borderBox[b + 1]) / 2,
+          cy = (borderBox[b + 2] + borderBox[b + 3]) / 2;
+        const reach = length - beyond(host, next, cx, cy);
+        return { x: cx + sideX[next] * reach, y: cy + sideY[next] * reach };
+      }
+    }
+    const reach = length - beyond(host, d, px, py);
+    return { x: px + sideX[d] * reach, y: py + sideY[d] * reach };
+  }
+
+  // Similarity draws each hair in, its community and the other hairs hold it off.
+  function holdHairs(s: State, only?: Uint8Array) {
+    if (!s.hairs.length) return;
+    measureBorders(s);
+    const { x, y, radius } = s;
+    const free = (i: number) =>
+      !s.pinned[i] && !s.hold[i] && (!only || only[i] === 1);
+    const fromX = Float64Array.from(s.hairs, (i) => x[i]);
+    const fromY = Float64Array.from(s.hairs, (i) => y[i]);
+    for (const i of s.hairs) {
+      if (!free(i)) continue;
+      const target = hairTarget(s, i, true);
+      const dx = target.x - x[i],
+        dy = target.y - y[i];
+      const distance = Math.hypot(dx, dy);
+      // Far hairs catch up in larger steps than near ones.
+      const step = Math.min(
+        distance * 0.2,
+        CONTACT_STEP + Math.max(0, distance - 120) * 0.2,
+      );
+      if (distance < 0.05) continue;
+      x[i] += (dx / distance) * step;
+      y[i] += (dy / distance) * step;
+    }
+    const spacing = s.layout.nodeSpacing * 0.6;
+    let widest = 0;
+    for (const i of s.hairs) widest = Math.max(widest, radius[i]);
+    const cell = 2 * widest + spacing || 1;
+    const buckets = new Map<number, number[]>();
+    const hashCell = (x: number, y: number) => (x * 73856093) ^ (y * 19349663);
+    for (const a of s.hairs) {
+      const cx = Math.floor(x[a] / cell);
+      const cy = Math.floor(y[a] / cell);
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          const near = buckets.get(hashCell(cx + ox, cy + oy));
+          if (!near) continue;
+          for (const b of near) {
+            let dx = x[b] - x[a],
+              dy = y[b] - y[a];
+            const apart = radius[a] + radius[b] + spacing;
+            if (dx * dx + dy * dy >= apart * apart) continue;
+            if (!dx && !dy) {
+              const angle = (a + b) * GOLDEN;
+              dx = Math.cos(angle) * 1e-3;
+              dy = Math.sin(angle) * 1e-3;
+            }
+            const distance = Math.hypot(dx, dy);
+            const push = ((apart - distance) / distance) * 0.5;
+            if (free(a)) ((x[a] -= dx * push), (y[a] -= dy * push));
+            if (free(b)) ((x[b] += dx * push), (y[b] += dy * push));
+          }
+        }
+      }
+      const key = hashCell(cx, cy);
+      const near = buckets.get(key);
+      if (!near) buckets.set(key, [a]);
+      // Sample crowded cells rather than comparing every pair in a stack.
+      else if (near.length < 8) near.push(a);
+      else near[a % near.length] = a;
+    }
+    s.hairs.forEach((i, k) => {
+      if (!free(i)) return;
+      keepOut(s, i);
+      if (s.active && (x[i] !== fromX[k] || y[i] !== fromY[k])) s.active[i] = 1;
+    });
+    s.dirty = true;
+  }
+
+  // Puts hairs straight where they belong; with `strays`, only those far off or inside a border.
+  function placeHairs(s: State, strays = false) {
+    if (!s.hairs.length) return;
+    measureBorders(s);
+    // Crowded hairs fan out this far on their own.
+    const far = 160 + s.layout.nodeSpacing * 1.5 * Math.sqrt(s.hairs.length);
+    const moved = new Uint8Array(s.n);
+    for (const i of s.hairs) {
+      if (s.pinned[i] || s.hold[i]) continue;
+      const host = s.host[i];
+      s.side[i] = strays && host >= 0 ? nearestSide(host, s.x[i], s.y[i]) : -1;
+      const target = hairTarget(s, i, false);
+      if (strays) {
+        const x = s.x[i],
+          y = s.y[i];
+        const near = Math.hypot(target.x - x, target.y - y) < far;
+        keepOut(s, i);
+        // Saved positions are rounded.
+        if (near && Math.hypot(s.x[i] - x, s.y[i] - y) < 1) {
+          s.x[i] = x;
+          s.y[i] = y;
+          continue;
+        }
+      }
+      s.x[i] = target.x;
+      s.y[i] = target.y;
+      moved[i] = 1;
+    }
+    if (moved.includes(1)) {
+      holdHairs(s, moved);
+      s.alpha = Math.max(s.alpha, 0.3);
+    }
   }
 
   // Seed the disconnected islands used when community layout is disabled.
@@ -1546,6 +1879,12 @@ export function meshRuntime(
   }
 
   function applyBodies(s: State) {
+    for (const i of s.hairs) {
+      const host = s.bodies[s.host[i]];
+      if (!host || s.pinned[i] || s.hold[i]) continue;
+      s.x[i] += host.dx;
+      s.y[i] += host.dy;
+    }
     for (const body of s.bodies) {
       if (!body.dx && !body.dy) continue;
       for (const i of body.members) {
@@ -2047,6 +2386,7 @@ export function meshRuntime(
         s.y,
         Array.from({ length: s.n }, (_, i) => i),
       );
+      placeHairs(s);
       s.dirty = true;
       s.alpha = Math.max(s.alpha, 0.6);
       return;
@@ -2221,7 +2561,8 @@ export function meshRuntime(
       );
     const lone: number[] = [];
     for (let g = 0; g < groups; g++)
-      if (lists[g].length === 1) lone.push(lists[g][0]);
+      if (lists[g].length === 1 && s.parent[lists[g][0]] < 0)
+        lone.push(lists[g][0]);
     const ring = Math.max(
       reach + s.layout.communityGap,
       (lone.length * spacing) / (Math.PI * 2),
@@ -2266,8 +2607,16 @@ export function meshRuntime(
         }
     }
 
+    // Hairs appear around their community, which carries them along as it glides.
+    placeHairs(s);
+    for (const i of s.hairs) {
+      const root = s.bodies[s.host[i]]?.members[0];
+      shownX[i] = s.x[i] + (root === undefined ? 0 : shownX[root] - s.x[root]);
+      shownY[i] = s.y[i] + (root === undefined ? 0 : shownY[root] - s.y[root]);
+    }
+
     // Lone songs appear on their ring while the groups glide from their estimates.
-    for (const id of lone) revealQueue.push(id);
+    for (const id of [...lone, ...s.hairs]) revealQueue.push(id);
     const finalX = s.x.slice();
     const finalY = s.y.slice();
     for (let f = 1; f < GLIDE_FRAMES; f++) {
@@ -2277,6 +2626,7 @@ export function meshRuntime(
         s.x[i] = shownX[i] + (finalX[i] - shownX[i]) * e;
         s.y[i] = shownY[i] + (finalY[i] - shownY[i]) * e;
       }
+      constrainHairs(s);
       s.dirty = true;
       yield true;
     }
@@ -2415,7 +2765,9 @@ export function meshRuntime(
       }
       for (const i of picked) chosen[i] = 1;
     }
-    for (let i = 0; i < n; i++) if (full.group[i] < 0) chosen[i] = 1;
+    // Hairs follow the full graph instead.
+    for (let i = 0; i < n; i++)
+      if (full.group[i] < 0 && full.parent[i] < 0) chosen[i] = 1;
     const map: number[] = [];
     const local = new Int32Array(n).fill(-1);
     for (let i = 0; i < n; i++)
@@ -2483,6 +2835,7 @@ export function meshRuntime(
       const a = local[full.ls[k]],
         b = local[full.lt[k]];
       if (
+        full.lback[k] !== 2 &&
         a >= 0 &&
         b >= 0 &&
         (full.group[full.ls[k]] < 0 || full.group[full.lt[k]] < 0)
@@ -2517,7 +2870,7 @@ export function meshRuntime(
     const nearD = new Float64Array(3),
       nearK = new Int32Array(3);
     for (let i = 0; i < n; i++) {
-      if (local[i] >= 0) continue;
+      if (local[i] >= 0 || full.group[i] < 0) continue;
       // The three nearest, earlier nodes first on ties.
       let found = 0;
       for (const k of skeletonNodes[full.group[i]]) {
@@ -2720,6 +3073,8 @@ export function meshRuntime(
       y = s.y[i];
     for (let j = 0; j < s.n; j++) {
       if (s.group[i] >= 0 && s.group[j] === s.group[i]) continue;
+      // Hairs wake themselves when what they hang from moves.
+      if (j !== i && s.parent[j] >= 0) continue;
       const dx = s.x[j] - x,
         dy = s.y[j] - y;
       const limit = reach + s.radius[j];
@@ -2936,7 +3291,10 @@ export function meshRuntime(
         (interactive ? 0.04 : cooling ? 0.09 : 0.05);
       if (now() - start > chunkMs) break;
     }
-    if (skeleton) skin(skeleton);
+    if (skeleton) {
+      skin(skeleton);
+      holdHairs(state);
+    }
     const settled = state.alpha < ALPHA_MIN && state.alphaTarget === 0;
     if (settled) settle();
     post(settled);
@@ -3045,6 +3403,7 @@ export function meshRuntime(
           separateBodies(s);
           applyBodies(s);
         }
+        if (!placement && !frozen) placeHairs(s, true);
         if (data.local?.length)
           state.active = neighbourhood(
             state,
@@ -3065,6 +3424,7 @@ export function meshRuntime(
       case "radius":
         dropSkeleton();
         state.radius = data.radius;
+        if (!frozen) constrainHairs(state);
         state.dirty = true;
         wake();
         break;
@@ -3144,6 +3504,7 @@ export function meshRuntime(
           );
           separateBodies(state, body, true);
           applyBodies(state);
+          constrainHairs(state);
           state.dirty = true;
           fullFrame = pendingFrame = true;
           post(false);
@@ -3188,7 +3549,18 @@ export function meshRuntime(
         break;
       case "release":
         if (state.communities) dropped(state.group[data.index]);
-        released.add(data.index);
+        if (state.parent[data.index] >= 0 && !frozen) {
+          const i = data.index;
+          state.hold[i] = 0;
+          if (stillDragging && !state.pinned[i]) {
+            measureBorders(state);
+            const target = hairTarget(state, i, false);
+            state.x[i] = target.x;
+            state.y[i] = target.y;
+            keepOut(state, i);
+            state.dirty = true;
+          } else state.alpha = Math.max(state.alpha, 0.3);
+        } else released.add(data.index);
         stillDragging = false;
         state.alphaTarget = 0;
         wake();
