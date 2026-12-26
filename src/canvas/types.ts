@@ -60,6 +60,19 @@ export type PendingConnection = {
   pointer: Point;
 };
 
+// What releasing a dragged edge would do: move one end to a port, put a node between both ends or remove the edge.
+export type CanvasEdgeDrop =
+  | { type: "reconnect"; end: PortType; node: string; port: string }
+  | { type: "insert"; node: string }
+  | { type: "remove" };
+
+export type DraggedEdge = {
+  id: string;
+  pointer: Point;
+  // Null snaps back.
+  drop: CanvasEdgeDrop | null;
+};
+
 export type CanvasState<N = unknown, E = unknown> = CanvasDocument<N, E> & {
   viewport: Viewport;
   size: Size;
@@ -67,6 +80,7 @@ export type CanvasState<N = unknown, E = unknown> = CanvasDocument<N, E> & {
   measured: Readonly<Record<string, MeasuredNode>>;
   marquee: Rect | null;
   connection: PendingConnection | null;
+  edgeDrag: DraggedEdge | null;
   // Nodes currently held by a pointer drag.
   dragging: ReadonlySet<string>;
   canUndo: boolean;

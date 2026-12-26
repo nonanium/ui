@@ -207,6 +207,7 @@
 }
 
 :root {
+  color-scheme: light;
   --ui-safe-area-top: env(safe-area-inset-top, 0px);
   --ui-safe-area-right: env(safe-area-inset-right, 0px);
   --ui-safe-area-bottom: env(safe-area-inset-bottom, 0px);
@@ -251,6 +252,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.225 0 0);
@@ -591,5 +593,85 @@
     width: 35%;
     margin-inline: auto;
     animation: none;
+  }
+}
+
+/* Native option lists follow the theme's tokens instead of the system's white menu */
+select[data-slot="native-select"] :is(option, optgroup) {
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+}
+
+/* Touch devices keep their own picker */
+@media (hover: hover) and (pointer: fine) {
+  @supports (appearance: base-select) {
+    select[data-slot="native-select"],
+    select[data-slot="native-select"]::picker(select) {
+      appearance: base-select;
+    }
+
+    select[data-slot="native-select"] {
+      align-items: center;
+    }
+
+    select[data-slot="native-select"]::picker-icon {
+      display: none;
+    }
+
+    select[data-slot="native-select"]::picker(select) {
+      min-width: anchor-size(width);
+      max-width: min(24rem, calc(100vw - 1rem));
+      max-height: min(20rem, 60vh);
+      margin-block: 0.25rem;
+      padding: 0.25rem;
+      border: 0;
+      border-radius: var(--radius);
+      background-color: var(--popover);
+      color: var(--popover-foreground);
+      box-shadow:
+        0 0 0 1px
+          color-mix(in oklab, var(--popover-foreground) 10%, transparent),
+        0 4px 12px -2px rgb(0 0 0 / 0.25);
+    }
+
+    select[data-slot="native-select"] option {
+      min-height: 1.75rem;
+      padding: 0.25rem 0.5rem;
+      border-radius: calc(var(--radius) * 0.8);
+      background-color: transparent;
+      font-size: 0.875rem;
+      line-height: 1.25rem;
+      overflow-wrap: anywhere;
+    }
+
+    select[data-slot="native-select"] option:is(:hover, :focus-visible) {
+      outline: none;
+      background-color: var(--accent);
+      color: var(--accent-foreground);
+    }
+
+    select[data-slot="native-select"] option:disabled {
+      background-color: transparent;
+      color: var(--muted-foreground);
+      opacity: 0.6;
+    }
+
+    select[data-slot="native-select"] option::checkmark {
+      order: 1;
+      margin-inline-start: auto;
+      font-size: 0.75rem;
+    }
+
+    select[data-slot="native-select"] optgroup {
+      padding-top: 0.25rem;
+      background-color: transparent;
+      color: var(--muted-foreground);
+      font-size: 0.75rem;
+      font-weight: 400;
+    }
+
+    select[data-slot="native-select"] optgroup option {
+      color: var(--popover-foreground);
+    }
   }
 }

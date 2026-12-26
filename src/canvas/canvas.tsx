@@ -34,6 +34,7 @@ import {
 import type {
   CanvasConnection,
   CanvasEdge,
+  CanvasEdgeDrop,
   CanvasEdgePath,
   CanvasNode,
   CanvasState,
@@ -72,6 +73,8 @@ export type CanvasProps<N = unknown, E = unknown> = {
     edge: CanvasEdge<E>,
     selected: boolean,
   ) => CanvasEdgeStyle | undefined;
+  // Names what releasing a dragged edge would do, beside the pointer.
+  edgeDropLabel?: (edge: CanvasEdge<E>, drop: CanvasEdgeDrop) => ReactNode;
   // Rendered behind the graph, e.g. a grid that follows the viewport.
   background?: ReactNode;
   // False skips the DOM node and edge layers, for graphs that draw themselves.
@@ -88,12 +91,22 @@ export type CanvasProps<N = unknown, E = unknown> = {
 const INTERACTIVE =
   "input, textarea, select, button, label, a[href], [contenteditable]:not([contenteditable='false']), [data-canvas-nodrag]";
 const DRAG_THRESHOLD = 3;
+// Screen pixels within which a dragged edge snaps to a port.
+const PORT_SNAP = 16;
 
 type Gesture =
   | { kind: "pan"; start: Point; origin: Viewport; moved: boolean }
   | { kind: "drag"; start: Point; origins: Map<string, Point>; moved: boolean }
   | { kind: "marquee"; start: Point; base: ReadonlySet<string> }
   | { kind: "connect" }
+  | {
+      kind: "edge";
+      id: string;
+      source: string;
+      target: string;
+      start: Point;
+      moved: boolean;
+    }
   | { kind: "pinch"; distance: number; midpoint: Point; zoom: number };
 
 export function Canvas<N, E>({
@@ -103,6 +116,7 @@ export function Canvas<N, E>({
   edgeArrows = false,
   edgeClassName,
   edgeStyle,
+  edgeDropLabel,
   background,
   nodeLayers = true,
   panOnDrag = true,
@@ -116,6 +130,7 @@ export function Canvas<N, E>({
   onPointerUp,
   onPointerCancel,
   onLostPointerCapture,
+  onContextMenu,
   onKeyDown,
   onKeyUp,
   onBlur,
@@ -128,6 +143,7 @@ export function Canvas<N, E>({
   const nudges = useRef(new Set<string>());
   const wheelModeRef = useRef(wheelMode);
   const connecting = useCanvasSelector((s) => s.connection !== null, store);
+  const draggingEdge = useCanvasSelector((s) => s.edgeDrag !== null, store);
 
   useLayoutEffect(() => {
     wheelModeRef.current = wheelMode;
@@ -149,6 +165,7 @@ export function Canvas<N, E>({
       activePointers.clear();
       store.setDragging([]);
       if (store.getState().connection) store.setConnection(null);
+      store.setEdgeDrag(null);
       if (store.getState().marquee) store.setMarquee(null);
     };
   }, [store]);
@@ -216,9 +233,65 @@ export function Canvas<N, E>({
     return () => root.removeEventListener("wheel", onWheel);
   }, [store, local]);
 
+  const edgeDropAt = (
+    edge: CanvasEdge<E>,
+    event: { clientX: number; clientY: number },
+  ): CanvasEdgeDrop | null => {
+    const root = rootRef.current!;
+    const { nodes, measured, viewport, size } = store.getState();
+    const point = local(event);
+    const valid = (drop: CanvasEdgeDrop) =>
+      store.isValidEdgeDrop(edge, drop) ? drop : null;
+    if (
+      point.x < 0 ||
+      point.y < 0 ||
+      point.x >= size.width ||
+      point.y >= size.height
+    )
+      return valid({ type: "remove" });
+
+    const hit = root.ownerDocument.elementFromPoint(
+      event.clientX,
+      event.clientY,
+    );
+    if (
+      !hit ||
+      hit.closest('[data-slot="canvas"]') !== root ||
+      hit.closest("[data-canvas-overlay]")
+    )
+      return null;
+
+    const world = store.screenToWorld(point);
+    let nearest: CanvasEdgeDrop | null = null;
+    let reach = PORT_SNAP / viewport.zoom;
+    for (const { id, position } of nodes)
+      for (const [port, { x, y, type }] of Object.entries(
+        measured[id]?.ports ?? {},
+      )) {
+        const distance = Math.hypot(
+          position.x + x - world.x,
+          position.y + y - world.y,
+        );
+        if (distance >= reach) continue;
+        reach = distance;
+        nearest = { type: "reconnect", end: type, node: id, port };
+      }
+    if (nearest) return valid(nearest);
+
+    const node = hit.closest<HTMLElement>("[data-canvas-node]");
+    if (
+      node &&
+      !node.dataset.canvasRail &&
+      node.closest('[data-slot="canvas"]') === root
+    )
+      return valid({ type: "insert", node: node.dataset.canvasNode! });
+    return null;
+  };
+
   const startPinch = () => {
     const [a, b] = [...pointers.current.values()];
     if (store.getState().connection) store.setConnection(null);
+    store.setEdgeDrag(null);
     store.setMarquee(null);
     store.setDragging([]);
     const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
@@ -234,10 +307,14 @@ export function Canvas<N, E>({
     onPointerDown?.(event);
     const target = event.target as Element;
     const root = event.currentTarget;
+    // Edge lines, and content placed on them that carries data-canvas-edge.
+    const edgeElement = target.closest<Element>("[data-canvas-edge]");
     if (
       event.defaultPrevented ||
       target.closest('[data-slot="canvas"]') !== root ||
-      target.closest(`[data-canvas-overlay], ${INTERACTIVE}`) ||
+      target.closest("[data-canvas-overlay]") ||
+      (!(edgeElement && store.options.onEdgeDrop) &&
+        target.closest(INTERACTIVE)) ||
       (event.button !== 0 && event.button !== 1)
     )
       return;
@@ -280,6 +357,30 @@ export function Canvas<N, E>({
       capture();
       return;
     }
+    if (edgeElement) {
+      const id = edgeElement.getAttribute("data-canvas-edge")!;
+      store.select({ edges: new Set([id]) }, additive ? "toggle" : "replace");
+      const edge = state.edges.find((e) => e.id === id);
+      if (
+        edge &&
+        !additive &&
+        store.options.onEdgeDrop &&
+        store.options.isEdgeDraggable?.(edge) !== false
+      ) {
+        gesture.current = {
+          kind: "edge",
+          id,
+          source: edge.source,
+          target: edge.target,
+          start: point,
+          moved: false,
+        };
+        // Preserve clicks on edge controls; SVG paths can disappear during a refresh.
+        capture(edgeElement instanceof SVGElement ? root : edgeElement);
+      } else if (event.pointerType === "touch") capture();
+      return;
+    }
+
     const nodeElement = target.closest<HTMLElement>("[data-canvas-node]");
     const portElement = target.closest<HTMLElement>("[data-canvas-port]");
 
@@ -338,16 +439,6 @@ export function Canvas<N, E>({
       gesture.current = { kind: "drag", start: point, origins, moved: false };
       store.setDragging(origins.keys());
       capture(target);
-      return;
-    }
-
-    const edgeElement = target.closest<HTMLElement>("[data-canvas-edge]");
-    if (edgeElement) {
-      store.select(
-        { edges: new Set([edgeElement.dataset.canvasEdge!]) },
-        additive ? "toggle" : "replace",
-      );
-      if (event.pointerType === "touch") capture();
       return;
     }
 
@@ -422,6 +513,23 @@ export function Canvas<N, E>({
     const dy = point.y - current.start.y;
     if (!current.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
 
+    if (current.kind === "edge") {
+      if (!current.moved)
+        event.currentTarget.setPointerCapture(event.pointerId);
+      current.moved = true;
+      const edge = store.getState().edges.find((e) => e.id === current.id);
+      store.setEdgeDrag(
+        edge && edge.source === current.source && edge.target === current.target
+          ? {
+              id: edge.id,
+              pointer: store.screenToWorld(point),
+              drop: edgeDropAt(edge, event),
+            }
+          : null,
+      );
+      return;
+    }
+
     if (current.kind === "pan") {
       current.moved = true;
       store.setViewport({
@@ -455,6 +563,20 @@ export function Canvas<N, E>({
       store.clearSelection();
     if (current?.kind === "marquee") store.setMarquee(null);
     if (current?.kind === "drag") store.setDragging([]);
+    if (current?.kind === "edge") {
+      store.setEdgeDrag(null);
+      const edge = store.getState().edges.find((e) => e.id === current.id);
+      if (
+        cancelled ||
+        !current.moved ||
+        !edge ||
+        edge.source !== current.source ||
+        edge.target !== current.target
+      )
+        return;
+      const drop = edgeDropAt(edge, event);
+      if (drop) store.options.onEdgeDrop?.(edge, drop);
+    }
     if (current?.kind === "connect") {
       const pending = store.getState().connection;
       store.setConnection(null);
@@ -527,6 +649,7 @@ export function Canvas<N, E>({
     else if (key === "escape") {
       gesture.current = null;
       store.setConnection(null);
+      store.setEdgeDrag(null);
       store.setMarquee(null);
       store.setDragging([]);
       store.clearSelection();
@@ -560,8 +683,9 @@ export function Canvas<N, E>({
         tabIndex={0}
         data-slot="canvas"
         data-connecting={connecting || undefined}
+        data-dragging-edge={draggingEdge || undefined}
         className={cn(
-          "relative touch-none overflow-hidden bg-background outline-none select-none [&_:is(input,textarea,[contenteditable])]:select-text",
+          "data-[dragging-edge]:cursor-grabbing relative touch-none overflow-hidden bg-background outline-none select-none [&_:is(input,textarea,[contenteditable])]:select-text",
           className,
         )}
         onPointerDown={handlePointerDown}
@@ -578,9 +702,32 @@ export function Canvas<N, E>({
           onLostPointerCapture?.(event);
           if (
             (event.target as Element).closest('[data-slot="canvas"]') ===
-            event.currentTarget
+              event.currentTarget &&
+            !event.currentTarget.hasPointerCapture(event.pointerId)
           )
             finish(event, true);
+        }}
+        onContextMenu={(event) => {
+          onContextMenu?.(event);
+          if (
+            (event.target as Element).closest('[data-slot="canvas"]') !==
+            event.currentTarget
+          )
+            return;
+          // Opening a menu ends the press that opened it.
+          const captured = event.target as Element;
+          for (const id of pointers.current.keys()) {
+            if (event.currentTarget.hasPointerCapture(id))
+              event.currentTarget.releasePointerCapture(id);
+            else if (captured.hasPointerCapture(id))
+              captured.releasePointerCapture(id);
+          }
+          pointers.current.clear();
+          gesture.current = null;
+          store.setConnection(null);
+          store.setEdgeDrag(null);
+          store.setMarquee(null);
+          store.setDragging([]);
         }}
         onKeyDown={handleKeyDown}
         onKeyUp={(event) => {
@@ -612,6 +759,11 @@ export function Canvas<N, E>({
           </ViewportLayer>
         )}
         <MarqueeLayer />
+        {edgeDropLabel && (
+          <EdgeDropLabel
+            label={edgeDropLabel as NonNullable<EdgeDropLabelProps["label"]>}
+          />
+        )}
         <RailsLayer store={store} />
         {children}
       </div>
@@ -655,6 +807,38 @@ const MarqueeLayer = () => {
     />
   );
 };
+
+type EdgeDropLabelProps = {
+  label: (edge: CanvasEdge<unknown>, drop: CanvasEdgeDrop) => ReactNode;
+};
+
+function EdgeDropLabel({ label }: EdgeDropLabelProps) {
+  const drag = useCanvasSelector((s) => s.edgeDrag);
+  const edges = useCanvasSelector((s) => s.edges);
+  const viewport = useCanvasSelector((s) => s.viewport);
+  const size = useCanvasSelector((s) => s.size);
+  const edge = drag && edges.find((e) => e.id === drag.id);
+  const text = edge && drag.drop && label(edge, drag.drop);
+  if (!text) return null;
+  const x = drag.pointer.x * viewport.zoom + viewport.x;
+  const y = drag.pointer.y * viewport.zoom + viewport.y;
+  const before = x > size.width / 2;
+  return (
+    <div
+      className={cn(
+        "pointer-events-none absolute z-20 w-max max-w-64 rounded-md bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md",
+        drag.drop?.type === "remove" && "text-destructive",
+      )}
+      style={{
+        left: clamp(x, 8, size.width - 8) + (before ? -12 : 12),
+        top: clamp(y + 16, 8, size.height - 36),
+        transform: before ? "translateX(-100%)" : undefined,
+      }}
+    >
+      {text}
+    </div>
+  );
+}
 
 const RAIL_INSET = 10;
 
@@ -755,6 +939,10 @@ const NodeView = memo(function NodeView({
   const store = useCanvasStore();
   const ref = useRef<HTMLDivElement>(null);
   const { id } = node;
+  const receivesEdge = useCanvasSelector(
+    ({ edgeDrag }) =>
+      edgeDrag?.drop?.type === "insert" && edgeDrag.drop.node === id,
+  );
 
   const remeasure = useCallback(() => {
     const element = ref.current;
@@ -825,6 +1013,7 @@ const NodeView = memo(function NodeView({
         ref={ref}
         data-canvas-node={id}
         data-selected={selected || undefined}
+        data-receives-edge={receivesEdge || undefined}
         className="absolute top-0 left-0"
         style={{
           transform: `translate(${node.position.x}px, ${node.position.y}px)`,
@@ -851,7 +1040,7 @@ export function CanvasNodeCard({
     <div
       data-slot="canvas-node-card"
       className={cn(
-        "relative min-w-32 cursor-grab rounded-lg border bg-card px-3 py-2 text-sm text-card-foreground shadow-sm transition-shadow active:cursor-grabbing",
+        "relative min-w-32 cursor-grab rounded-lg border bg-card px-3 py-2 text-sm text-card-foreground shadow-sm transition-shadow active:cursor-grabbing in-data-[receives-edge]:ring-2 in-data-[receives-edge]:ring-primary",
         node?.selected && "ring-2 ring-primary",
         className,
       )}
@@ -901,6 +1090,7 @@ export function CanvasPort({
       className={cn(
         "absolute z-10 cursor-crosshair rounded-full border-2 border-background bg-muted-foreground transition-[scale,background-color] hover:bg-primary",
         type === "target" && "in-data-[connecting]:bg-primary/70",
+        "in-data-[dragging-edge]:bg-primary/70",
         span
           ? cn(sideBarPlacement[placement], vertical ? "w-2" : "h-2")
           : cn("size-3 hover:scale-125", portPlacement[placement]),
@@ -984,6 +1174,7 @@ const EdgesLayer = memo(function EdgesLayer({
   const measured = useCanvasSelector((s) => s.measured);
   const selected = useCanvasSelector((s) => s.selection.edges);
   const connection = useCanvasSelector((s) => s.connection);
+  const edgeDrag = useCanvasSelector((s) => s.edgeDrag);
   const store = useCanvasStore();
   const rails = store.options.rails;
   // Rail endpoints sit on the visible canvas edge, so they follow the viewport.
@@ -1046,7 +1237,80 @@ const EdgesLayer = memo(function EdgesLayer({
       kind,
     );
     if (!from || !to) return null;
+    if (edgeDrag?.id === edge.id)
+      return <g key={edge.id}>{drawDragged(kind, from, to)}</g>;
     return drawEdge(edge, kind, from, to);
+  };
+
+  // The dragged edge as it would end up, or bent to the pointer while nothing takes it.
+  const drawDragged = (kind: CanvasEdgePath, from: Anchor, to: Anchor) => {
+    const { pointer, drop } = edgeDrag!;
+    const forward = from.point.x <= to.point.x;
+    let entry: Anchor = { point: pointer, side: forward ? "left" : "right" };
+    let exit: Anchor = { point: pointer, side: forward ? "right" : "left" };
+    let segments: [Anchor, Anchor][] = [];
+
+    if (drop?.type === "reconnect") {
+      const port = endpoint(
+        measured,
+        byId,
+        drop.node,
+        drop.port,
+        drop.end === "source" ? to.point : from.point,
+        kind,
+      );
+      if (port) segments = [drop.end === "source" ? [port, to] : [from, port]];
+    } else {
+      const node = drop?.type === "insert" && byId.get(drop.node);
+      if (node) {
+        const rect = nodeRect(node, measured[node.id]);
+        // Goes through the node's first input and output when it has them.
+        const first = (type: PortType, fallback: Anchor): Anchor => {
+          const [port] = Object.values(measured[node.id]?.ports ?? {})
+            .filter((p) => p.type === type)
+            .sort((a, b) => a.y - b.y);
+          return port
+            ? {
+                point: {
+                  x: node.position.x + port.x,
+                  y: node.position.y + port.y,
+                },
+                side: port.side,
+              }
+            : fallback;
+        };
+        entry = first("target", rectAnchor(rect, from.point, kind));
+        exit = first("source", rectAnchor(rect, to.point, kind));
+      }
+      segments = [
+        [from, entry],
+        [exit, to],
+      ];
+    }
+
+    return segments.map(([start, end], i) => {
+      const { d, end: tip, direction } = edgeGeometry(kind, start, end);
+      return (
+        <g
+          key={i}
+          className={
+            drop?.type === "remove" ? "text-destructive/60" : "text-primary"
+          }
+        >
+          <path
+            d={d}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.5}
+            strokeDasharray={drop?.type === "remove" ? "3 6" : "6 4"}
+            strokeLinecap="round"
+          />
+          {edgeArrows && (drop?.type === "insert" || end === to) && (
+            <path d={arrowHead(tip, direction)} fill="currentColor" />
+          )}
+        </g>
+      );
+    });
   };
 
   const drawEdge = (
@@ -1079,6 +1343,9 @@ const EdgesLayer = memo(function EdgesLayer({
         data-selected={isSelected || undefined}
         className={cn(
           "cursor-pointer text-muted-foreground/70 hover:text-muted-foreground",
+          store.options.onEdgeDrop &&
+            store.options.isEdgeDraggable?.(edge) !== false &&
+            "cursor-grab hover:text-primary",
           isSelected && "text-primary hover:text-primary",
           edgeClassName?.(edge, isSelected),
         )}

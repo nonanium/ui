@@ -13,6 +13,7 @@ import {
   type CanvasDocument,
   type CanvasEdge,
   type CanvasNode,
+  type CanvasStore,
 } from "@nonanium/ui/canvas";
 
 type Step = {
@@ -171,7 +172,8 @@ export function CanvasShowcase() {
       <p className="text-sm text-muted-foreground">
         Drag or scroll to pan, Ctrl+scroll or pinch to zoom, and Shift-drag to
         box-select. Drag from an output port to an input to connect. Delete
-        removes the selection, and Ctrl+Z / Ctrl+Shift+Z undo and redo.
+        removes the selection, and Ctrl+Z / Ctrl+Shift+Z undo and redo. In the
+        free-form graph, drag a line onto a port, onto a card or off the canvas.
       </p>
       <FreeformGraph />
       <Canvas
@@ -282,7 +284,41 @@ function StationCard({ node }: { node: CanvasNode<Station> }) {
 }
 
 function FreeformGraph() {
-  const store = useCanvas<Station>(stations);
+  const store: CanvasStore<Station> = useCanvas<Station>({
+    ...stations,
+    onEdgeDrop: (edge, drop) => {
+      const { nodes, edges } = store.getState();
+      const rest = edges.filter((e) => e.id !== edge.id);
+      const next =
+        drop.type === "remove"
+          ? rest
+          : drop.type === "reconnect"
+            ? [
+                ...rest,
+                {
+                  ...edge,
+                  [drop.end]: drop.node,
+                  [`${drop.end}Port`]: drop.port,
+                },
+              ]
+            : [
+                ...rest,
+                { ...edge, target: drop.node, targetPort: "in" },
+                {
+                  ...edge,
+                  id: crypto.randomUUID(),
+                  source: drop.node,
+                  sourcePort: nodes.find((n) => n.id === drop.node)!.data
+                    .outputs[0].id,
+                },
+              ];
+      store.setDocument({ nodes, edges: next });
+    },
+    isValidEdgeDrop: (_, drop) =>
+      drop.type !== "insert" ||
+      !!store.getState().nodes.find((n) => n.id === drop.node)?.data.outputs
+        .length,
+  });
   const selection = useCanvasSelector((s) => s.selection, store);
   const nodes = useCanvasSelector((s) => s.nodes, store);
   const edges = useCanvasSelector((s) => s.edges, store);
@@ -342,6 +378,13 @@ function FreeformGraph() {
         fitViewOnMount
         edgeArrows
         renderNode={(node) => <StationCard node={node} />}
+        edgeDropLabel={(_, drop) =>
+          drop.type === "remove"
+            ? "Remove connection"
+            : drop.type === "insert"
+              ? `Put ${drop.node} in between`
+              : `${drop.end === "target" ? "Lead to" : "Start from"} ${drop.node}`
+        }
         edgeStyle={(edge) =>
           edge.source === "B" ? { dash: "5 4" } : undefined
         }

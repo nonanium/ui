@@ -278,7 +278,7 @@ border-color: color-mix(in srgb, var(--ring) 60%, transparent);`,
     "Bordered destructive variant",
     "Buttons",
     "both",
-    `[data-slot][data-variant="destructive"]`,
+    `[data-slot]:not([role="menuitem"])[data-variant="destructive"]`,
     `border: var(--ui-border-width) solid var(--destructive);`,
   ),
   rule(

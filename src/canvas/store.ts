@@ -17,10 +17,12 @@ import type {
   CanvasConnection,
   CanvasDocument,
   CanvasEdge,
+  CanvasEdgeDrop,
   CanvasNode,
   CanvasRails,
   CanvasSelection,
   CanvasState,
+  DraggedEdge,
   MeasuredNode,
   PendingConnection,
   Point,
@@ -46,6 +48,11 @@ export type CanvasOptions<N = unknown, E = unknown> = {
   createEdge?: (connection: CanvasConnection) => CanvasEdge<E> | null;
   // Reject a proposed edit before applying it or advancing history.
   onBeforeChange?: (document: CanvasDocument<N, E>) => boolean;
+  // Lets edges be dragged onto ports, onto nodes or off the canvas. The app applies the drop.
+  onEdgeDrop?: (edge: CanvasEdge<E>, drop: CanvasEdgeDrop) => void;
+  isEdgeDraggable?: (edge: CanvasEdge<E>) => boolean;
+  // Return false to reject a drop that would otherwise be possible.
+  isValidEdgeDrop?: (edge: CanvasEdge<E>, drop: CanvasEdgeDrop) => boolean;
   onSelectionChange?: (selection: CanvasSelection) => void;
   onChange?: (document: CanvasDocument<N, E>) => void;
 };
@@ -94,6 +101,7 @@ export class CanvasStore<N = unknown, E = unknown> {
       measured: Object.create(null),
       marquee: null,
       connection: null,
+      edgeDrag: null,
       dragging: new Set(),
       canUndo: false,
       canRedo: false,
@@ -339,6 +347,25 @@ export class CanvasStore<N = unknown, E = unknown> {
     );
   }
 
+  isValidEdgeDrop(edge: CanvasEdge<E>, drop: CanvasEdgeDrop) {
+    if (drop.type === "insert") {
+      if (drop.node === edge.source || drop.node === edge.target) return false;
+    } else if (drop.type === "reconnect") {
+      const { end, node, port } = drop;
+      if (edge[end] === node && edge[`${end}Port`] === port) return false;
+      const connection = {
+        source: edge.source,
+        sourcePort: edge.sourcePort,
+        target: edge.target,
+        targetPort: edge.targetPort,
+        [end]: node,
+        [`${end}Port`]: port,
+      };
+      if (!this.isValidConnection(connection)) return false;
+    }
+    return this.options.isValidEdgeDrop?.(edge, drop) !== false;
+  }
+
   connect(connection: CanvasConnection) {
     if (!this.isValidConnection(connection)) return null;
     const { edges } = this.state;
@@ -531,6 +558,10 @@ export class CanvasStore<N = unknown, E = unknown> {
 
   setConnection(connection: PendingConnection | null) {
     this.set({ connection });
+  }
+
+  setEdgeDrag(edgeDrag: DraggedEdge | null) {
+    if (edgeDrag || this.state.edgeDrag) this.set({ edgeDrag });
   }
 }
 
