@@ -1289,12 +1289,15 @@ const EdgesLayer = memo(function EdgesLayer({
     }
 
     return segments.map(([start, end], i) => {
-      const { d, end: tip, direction } = edgeGeometry(kind, start, end);
+      const arrow = edgeArrows && (drop?.type === "insert" || end === to);
+      const { d, end: tip, direction } = edgeGeometry(kind, start, end, arrow);
       return (
         <g
           key={i}
           className={
-            drop?.type === "remove" ? "text-destructive/60" : "text-primary"
+            drop?.type === "remove"
+              ? "text-[color-mix(in_oklab,var(--destructive)_60%,var(--background))]"
+              : "text-primary"
           }
         >
           <path
@@ -1305,9 +1308,7 @@ const EdgesLayer = memo(function EdgesLayer({
             strokeDasharray={drop?.type === "remove" ? "3 6" : "6 4"}
             strokeLinecap="round"
           />
-          {edgeArrows && (drop?.type === "insert" || end === to) && (
-            <path d={arrowHead(tip, direction)} fill="currentColor" />
-          )}
+          {arrow && <path d={arrowHead(tip, direction)} fill="currentColor" />}
         </g>
       );
     });
@@ -1331,7 +1332,7 @@ const EdgesLayer = memo(function EdgesLayer({
         point: { x: to.point.x + v.x * 7, y: to.point.y + v.y * 7 },
       };
     }
-    const geometry = edgeGeometry(kind, from, to);
+    const geometry = edgeGeometry(kind, from, to, edgeArrows);
     const isSelected = selected.has(edge.id);
     const look = edgeStyle?.(edge, isSelected);
     if (look?.hidden) return null;
@@ -1342,7 +1343,7 @@ const EdgesLayer = memo(function EdgesLayer({
         data-canvas-edge={edge.id}
         data-selected={isSelected || undefined}
         className={cn(
-          "cursor-pointer text-muted-foreground/70 hover:text-muted-foreground",
+          "cursor-pointer text-[color-mix(in_oklab,var(--muted-foreground)_70%,var(--background))] hover:text-muted-foreground",
           store.options.onEdgeDrop &&
             store.options.isEdgeDraggable?.(edge) !== false &&
             "cursor-grab hover:text-primary",
@@ -1352,7 +1353,7 @@ const EdgesLayer = memo(function EdgesLayer({
         style={look?.color && !isSelected ? { color: look.color } : undefined}
       >
         <path
-          d={geometry.d}
+          d={`${geometry.d} L${geometry.end.x},${geometry.end.y}`}
           fill="none"
           stroke="transparent"
           strokeWidth={14}
