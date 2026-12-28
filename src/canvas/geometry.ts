@@ -143,6 +143,8 @@ export const sideVector: Record<PortSide, Point> = {
   bottom: { x: 0, y: 1 },
 };
 
+const ARROW_SIZE = 9;
+
 export type EdgeGeometry = {
   d: string;
   end: Point;
@@ -153,25 +155,32 @@ export function edgeGeometry(
   kind: CanvasEdgePath,
   from: Anchor,
   to: Anchor,
+  arrow = false,
 ): EdgeGeometry {
   const a = from.point;
-  const b = to.point;
+  const tip = to.point;
+  // With an arrow, the line stops at the head's base so it can't show past the tip.
+  const inset = arrow ? ARROW_SIZE : 0;
 
   if (kind === "straight") {
+    const direction = { x: tip.x - a.x, y: tip.y - a.y };
+    const length = Math.hypot(direction.x, direction.y) || 1;
+    const t = Math.max(0, 1 - inset / length);
     return {
-      d: `M${a.x},${a.y} L${b.x},${b.y}`,
-      end: b,
-      direction: { x: b.x - a.x, y: b.y - a.y },
+      d: `M${a.x},${a.y} L${a.x + direction.x * t},${a.y + direction.y * t}`,
+      end: tip,
+      direction,
     };
   }
 
   const va = sideVector[from.side];
   const vb = sideVector[to.side];
+  const b = { x: tip.x + vb.x * inset, y: tip.y + vb.y * inset };
 
   if (kind === "step") {
     const gap = 24;
     const p1 = { x: a.x + va.x * gap, y: a.y + va.y * gap };
-    const p2 = { x: b.x + vb.x * gap, y: b.y + vb.y * gap };
+    const p2 = { x: tip.x + vb.x * gap, y: tip.y + vb.y * gap };
     const horizontal = va.x !== 0;
     const knee = horizontal
       ? { x: (p1.x + p2.x) / 2, y: p1.y }
@@ -180,8 +189,8 @@ export function edgeGeometry(
     const points = [a, p1, knee, knee2, p2, b];
     return {
       d: "M" + points.map((p) => `${p.x},${p.y}`).join(" L"),
-      end: b,
-      direction: { x: b.x - p2.x, y: b.y - p2.y },
+      end: tip,
+      direction: { x: -vb.x, y: -vb.y },
     };
   }
 
@@ -190,12 +199,16 @@ export function edgeGeometry(
   const c2 = { x: b.x + vb.x * reach, y: b.y + vb.y * reach };
   return {
     d: `M${a.x},${a.y} C${c1.x},${c1.y} ${c2.x},${c2.y} ${b.x},${b.y}`,
-    end: b,
-    direction: { x: b.x - c2.x, y: b.y - c2.y },
+    end: tip,
+    direction: { x: -vb.x, y: -vb.y },
   };
 }
 
-export function arrowHead(end: Point, direction: Point, size = 9): string {
+export function arrowHead(
+  end: Point,
+  direction: Point,
+  size = ARROW_SIZE,
+): string {
   const length = Math.hypot(direction.x, direction.y) || 1;
   const ux = direction.x / length;
   const uy = direction.y / length;
