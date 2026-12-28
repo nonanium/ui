@@ -630,6 +630,16 @@ export class MeshView {
     return index >= 0 ? this.nodes[index] : null;
   }
 
+  // Nodes of the community whose outline is under a client (viewport) point.
+  communityAt(clientX: number, clientY: number) {
+    if (!this.placed() || !this.options.communities) return null;
+    const groups = this.regionAt(this.local({ clientX, clientY }))?.region
+      .groups;
+    return groups?.length === 1
+      ? this.members[groups[0]].map((i) => this.nodes[i])
+      : null;
+  }
+
   // Keeps the followed node centred while it moves.
   private follow(animate: boolean) {
     const id = this.options.follow;

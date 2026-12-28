@@ -86,6 +86,8 @@ export type MeshGraphHandle = {
   snapshot: () => MeshSnapshot | null;
   inspect: () => MeshInspection;
   nodeAt: (clientX: number, clientY: number) => MeshNode | null;
+  // Nodes of the community whose outline is under the point.
+  communityAt: (clientX: number, clientY: number) => MeshNode[] | null;
   // Live node centre in world space.
   getNodePosition: (id: string) => Point | null;
   // Redraws, e.g. after data read by `onDraw` changes outside React.
@@ -347,6 +349,7 @@ export function MeshGraph({
           viewport: store.getState().viewport,
         },
       nodeAt: (x, y) => viewRef.current?.nodeAt(x, y) ?? null,
+      communityAt: (x, y) => viewRef.current?.communityAt(x, y) ?? null,
       getNodePosition: (id) => viewRef.current?.position(id) ?? null,
       redraw: () => viewRef.current?.invalidate(),
     }),
