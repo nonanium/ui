@@ -46,7 +46,7 @@ export type MeshDecorations = {
 
 export type MeshStore = CanvasStore<MeshNodeData, MeshEdgeData>;
 export type MeshNode = CanvasNode<MeshNodeData>;
-type MeshEdge = CanvasEdge<MeshEdgeData>;
+export type MeshEdge = CanvasEdge<MeshEdgeData>;
 
 // Positions are node centres in world space.
 export type MeshSnapshot = {
@@ -628,6 +628,14 @@ export class MeshView {
     if (!this.placed() || this.overview) return null;
     const index = this.indexAt(this.local({ clientX, clientY }));
     return index >= 0 ? this.nodes[index] : null;
+  }
+
+  // Drawn edge under a client (viewport) point, unless a node covers it.
+  edgeAt(clientX: number, clientY: number) {
+    if (!this.placed() || this.overview) return null;
+    const point = this.local({ clientX, clientY });
+    const index = this.indexAt(point) < 0 ? this.edgeIndexAt(point) : -1;
+    return index >= 0 ? this.edges[index] : null;
   }
 
   // Nodes of the community whose outline is under a client (viewport) point.
@@ -1290,7 +1298,7 @@ export class MeshView {
     return best;
   }
 
-  private edgeAt(point: { x: number; y: number }) {
+  private edgeIndexAt(point: { x: number; y: number }) {
     const { x: vx, y: vy, zoom } = this.store.getState().viewport;
     const { x, y } = this.engine;
     for (const k of this.drawnEdges) {
@@ -1336,7 +1344,7 @@ export class MeshView {
       return;
     const point = this.local(event);
     const index = this.overview ? -1 : this.indexAt(point);
-    const edge = index < 0 && !this.overview ? this.edgeAt(point) : -1;
+    const edge = index < 0 && !this.overview ? this.edgeIndexAt(point) : -1;
     if (
       index < 0 &&
       edge < 0 &&
@@ -1438,7 +1446,7 @@ export class MeshView {
           : undefined;
       return this.hover(
         index,
-        hit && (this.overview || this.edgeAt(point) < 0)
+        hit && (this.overview || this.edgeIndexAt(point) < 0)
           ? hit.region
           : undefined,
       );

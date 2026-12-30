@@ -38,6 +38,7 @@ import {
   clearSavedMesh,
   MeshView,
   readSavedMesh,
+  type MeshEdge,
   type MeshInspection,
   type MeshNode,
   type MeshDecorations,
@@ -86,6 +87,7 @@ export type MeshGraphHandle = {
   snapshot: () => MeshSnapshot | null;
   inspect: () => MeshInspection;
   nodeAt: (clientX: number, clientY: number) => MeshNode | null;
+  edgeAt: (clientX: number, clientY: number) => MeshEdge | null;
   // Nodes of the community whose outline is under the point.
   communityAt: (clientX: number, clientY: number) => MeshNode[] | null;
   // Live node centre in world space.
@@ -349,6 +351,7 @@ export function MeshGraph({
           viewport: store.getState().viewport,
         },
       nodeAt: (x, y) => viewRef.current?.nodeAt(x, y) ?? null,
+      edgeAt: (x, y) => viewRef.current?.edgeAt(x, y) ?? null,
       communityAt: (x, y) => viewRef.current?.communityAt(x, y) ?? null,
       getNodePosition: (id) => viewRef.current?.position(id) ?? null,
       redraw: () => viewRef.current?.invalidate(),
