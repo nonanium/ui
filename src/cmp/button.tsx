@@ -12,7 +12,7 @@ const buttonVariants = cva(
       variant: {
         ...controlVariantClasses,
         default:
-          "bg-primary! bg-none! text-primary-foreground! shadow-none! hover:bg-primary/80! focus-visible:bg-primary/80! aria-expanded:bg-primary/80!",
+          "bg-primary! bg-none! text-primary-foreground! shadow-none! hover:bg-primary/80! focus-visible:bg-primary/80! aria-expanded:bg-primary/80! disabled:bg-muted! disabled:aria-expanded:bg-muted! disabled:text-muted-foreground! disabled:opacity-100",
       },
       size: {
         default:
