@@ -18,6 +18,8 @@ export type MeshRuntimeMessage =
       placing: boolean;
       // Nodes placed since the last frame, in the order they should appear.
       revealed?: Int32Array;
+      // True while nodes travel to their places after an update.
+      travelling: boolean;
     }
   | { type: "ack"; request: number }
   | { type: "error"; message: string };
@@ -115,6 +117,7 @@ export function meshRuntime(
   const ALPHA_MIN = 0.001;
   const CONTACT_STEP = 12;
   const RELEASE_TICKS = 36;
+  const TRAVEL_MS = 700;
   // Communities this small dock beside the larger community they are most similar to.
   const DOCKED_MEMBERS = 5;
   const hash = (value: string) => {
@@ -1329,7 +1332,7 @@ export function meshRuntime(
       for (let pass = 0; pass < 4; pass++)
         if (!pressBorders(s, pass === 0)) break;
     }
-    if (!s.skeleton) holdHairs(s);
+    if (!s.skeleton) holdHairs(s, tidying ? (active ?? undefined) : undefined);
     s.dirty = true;
   }
 
@@ -1575,14 +1578,14 @@ export function meshRuntime(
   }
 
   // Puts hairs straight where they belong; with `strays`, only those far off or inside a border.
-  function placeHairs(s: State, strays = false) {
+  function placeHairs(s: State, strays = false, only?: Uint8Array) {
     if (!s.hairs.length) return;
     measureBorders(s);
     // Crowded hairs fan out this far on their own.
     const far = 160 + s.layout.nodeSpacing * 1.5 * Math.sqrt(s.hairs.length);
     const moved = new Uint8Array(s.n);
     for (const i of s.hairs) {
-      if (s.pinned[i] || s.hold[i]) continue;
+      if (s.pinned[i] || s.hold[i] || (only && !only[i])) continue;
       const host = s.host[i];
       s.side[i] = strays && host >= 0 ? nearestSide(host, s.x[i], s.y[i]) : -1;
       const target = hairTarget(s, i, false);
@@ -1901,8 +1904,12 @@ export function meshRuntime(
   function repelBodies(s: State, alpha: number, live = false) {
     const charge = (s.layout.repulsion / 95) * alpha;
     if (!(charge > 0) || s.bodies.length < 2) return;
+    // Pushing a community that is only partly awake would tear those songs out of it.
     const awake = (body: Body) =>
-      !s.active || body.members.some((i) => s.active![i]);
+      !s.active ||
+      (tidying
+        ? body.members.every((i) => s.active![i])
+        : body.members.some((i) => s.active![i]));
     const ordered = s.bodies.filter(
       (body) => body.members.length && body.dock < 0 && awake(body),
     );
@@ -2073,7 +2080,13 @@ export function meshRuntime(
   function holdDocks(s: State) {
     for (const body of s.bodies) {
       if (body.dock < 0 || !body.members.length) continue;
-      if (s.active && !body.members.some((i) => s.active![i])) continue;
+      if (
+        s.active &&
+        !(tidying
+          ? body.members.every((i) => s.active![i])
+          : body.members.some((i) => s.active![i]))
+      )
+        continue;
       const host = s.bodies[body.dock];
       if (!host.members.length || body.fixed) continue;
       // The held community follows the pointer; it docks again once released.
@@ -2695,6 +2708,55 @@ export function meshRuntime(
   let fullFrame = true;
   let awaitingPaint = false;
   let pendingFrame = false;
+  // Songs on their way to their places after an update; physics waits until they arrive.
+  let travel:
+    | {
+        fromX: Float64Array;
+        fromY: Float64Array;
+        x: Float64Array;
+        y: Float64Array;
+        active: Uint8Array;
+        start: number;
+      }
+    | undefined;
+  // Set while the songs woken by an update settle; the rest of the map sleeps.
+  let tidying = false;
+  let pausedAt = 0;
+
+  function updateMask(s: State, woken: number[], moved: number[]) {
+    const active = new Uint8Array(s.n);
+    for (const i of woken) active[i] = 1;
+    const shifted = new Uint8Array(s.n);
+    for (const i of moved) shifted[i] = 1;
+    for (const i of s.hairs) {
+      const p = s.parent[i];
+      if (active[p] || shifted[p]) active[i] = 1;
+    }
+    return active;
+  }
+
+  // Moves travelling songs along and carries on with physics once they are there.
+  function advanceTravel(arrive = false) {
+    if (!travel) return;
+    const { fromX, fromY, x, y, active, start } = travel;
+    const t = arrive ? 1 : Math.min(1, (now() - start) / TRAVEL_MS);
+    const e = t * t * (3 - 2 * t);
+    for (let i = 0; i < state.n; i++) {
+      if (state.pinned[i] || state.parent[i] >= 0) continue;
+      state.x[i] = t === 1 ? x[i] : fromX[i] + (x[i] - fromX[i]) * e;
+      state.y[i] = t === 1 ? y[i] : fromY[i] + (y[i] - fromY[i]) * e;
+    }
+    holdHairs(state, active);
+    state.dirty = true;
+    fullFrame = true;
+    if (t < 1) return;
+    travel = undefined;
+    measureBodies(state);
+    state.active = active;
+    interactive = tidying = true;
+    if (state.hairs.some((i) => active[i]))
+      state.alpha = Math.max(state.alpha, 0.3);
+  }
 
   // Zoomed out, each community runs as a rough skeleton and its other songs follow by skinning.
   type Skeleton = {
@@ -2960,6 +3022,7 @@ export function meshRuntime(
       !wantSkeleton ||
       frozen ||
       placement ||
+      tidying ||
       draggedNode >= 0 ||
       // Grips and released holds index the full graph, so finish them there.
       released.size > 0 ||
@@ -3179,6 +3242,7 @@ export function meshRuntime(
       {
         type: "tick",
         placing: placement !== null,
+        travelling: travel !== undefined,
         revealed,
         interpolate: !!drag && !stillDragging && !frozen && !settled,
         indices,
@@ -3202,7 +3266,7 @@ export function meshRuntime(
   }
 
   function settle() {
-    cooling = false;
+    cooling = tidying = false;
     springMask = undefined;
     springLinks = undefined;
     springs = [];
@@ -3270,6 +3334,12 @@ export function meshRuntime(
         return;
       }
     }
+    if (travel && !frozen) {
+      advanceTravel();
+      post(false);
+      timer = setTimeout(loop, Math.max(0, 16 - (now() - start)));
+      return;
+    }
     if (frozen || state.n === 0) {
       settle();
       post(true);
@@ -3332,6 +3402,19 @@ export function meshRuntime(
       pendingFrame = false;
     }
     revision = data.revision ?? revision;
+    // Anything that touches the layout finds every song already in its place.
+    if (
+      ["layout", "pins", "drag", "drag-group", "rearrange"].includes(
+        data.type,
+      ) ||
+      (data.type === "freeze" && data.frozen)
+    ) {
+      // Pinning snapshots the selected songs at the last displayed position.
+      if (data.type === "pins") state.pinned = data.pinned;
+      advanceTravel(true);
+      if (data.type === "layout" && tidying) interactive = false;
+      if (data.type !== "pins") tidying = false;
+    }
     switch (data.type) {
       case "helpers":
         helpers = (data.ports as MessagePort[]).map((port) => {
@@ -3360,6 +3443,7 @@ export function meshRuntime(
         break;
       }
       case "graph": {
+        travel = undefined;
         broken = false;
         cooling = false;
         const s = createState(data.x.length, data.layout);
@@ -3384,14 +3468,22 @@ export function meshRuntime(
         groupCount = data.groupNames.length;
         draggedNode = -1;
         drag = undefined;
-        interactive = stillDragging = false;
+        interactive = stillDragging = tidying = false;
         prepare(s);
         s.alpha = Math.max(data.keepAlpha ? state.alpha : 0, data.reheat ?? 0);
         skeleton = null;
         state = s;
         released.clear();
+        heldGroup = -1;
         revealQueue = [];
         placement = data.rearrange ? rearrange(s) : null;
+        // Small communities dock by where they are going, not by where they set off.
+        const transition = frozen ? undefined : data.transition;
+        const { x: fromX, y: fromY } = s;
+        if (transition) {
+          s.x = transition.x;
+          s.y = transition.y;
+        }
         buildBodies(s);
         for (let g = 0; g < s.bodies.length; g++) {
           s.bodies[g].tx = data.groupX?.[g] ?? 0;
@@ -3399,17 +3491,48 @@ export function meshRuntime(
         }
         // Without a new placement, the map's positions say where small communities were left.
         if (!placement) dockByPosition(s, s.bodies);
+        if (transition) {
+          s.x = fromX;
+          s.y = fromY;
+          const moved: number[] = [];
+          for (let i = 0; i < s.n; i++)
+            if (fromX[i] !== transition.x[i] || fromY[i] !== transition.y[i])
+              moved.push(i);
+          const active = updateMask(s, transition.wake, moved);
+          s.x = fromX.slice();
+          s.y = fromY.slice();
+          measureBodies(s);
+          travel = {
+            fromX,
+            fromY,
+            x: transition.x,
+            y: transition.y,
+            active,
+            start: paused ? pausedAt : now(),
+          };
+          wake();
+          break;
+        }
         if (!placement && !frozen && !data.preservePositions) {
           separateBodies(s);
           applyBodies(s);
         }
-        if (!placement && !frozen) placeHairs(s, true);
-        if (data.local?.length)
+        if (!placement && !frozen && !data.update) placeHairs(s, true);
+        if (data.update) {
+          interactive = tidying = true;
+          state.active = updateMask(state, data.local ?? [], data.update.moved);
+          placeHairs(
+            s,
+            data.update.restore && !frozen,
+            data.update.restore && !frozen ? undefined : state.active,
+          );
+        } else if (data.local?.length) {
           state.active = neighbourhood(
             state,
             data.local,
             data.preservePositions ? data.local.length : 64,
           );
+        }
         wake();
         break;
       }
@@ -3431,12 +3554,22 @@ export function meshRuntime(
       case "pins":
         dropSkeleton();
         state.pinned = data.pinned;
+        if (data.position) {
+          for (let i = 0; i < state.n; i++) {
+            if (!state.pinned[i]) continue;
+            state.x[i] = data.position.x[i];
+            state.y[i] = data.position.y[i];
+          }
+          state.dirty = fullFrame = true;
+        }
         if (drag) drag.anchors = gripAnchors(state, drag.body);
         measureBodies(state);
         state.alpha = Math.max(state.alpha, 0.3);
         wake();
         break;
       case "positions":
+        travel = undefined;
+        if (tidying) interactive = tidying = false;
         dropSkeleton();
         state.x = data.x;
         state.y = data.y;
@@ -3590,6 +3723,8 @@ export function meshRuntime(
         wake();
         break;
       case "pause":
+        if (data.paused && !paused) pausedAt = now();
+        if (!data.paused && paused && travel) travel.start += now() - pausedAt;
         paused = data.paused;
         if (paused) cancel();
         wake();

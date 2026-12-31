@@ -20,6 +20,7 @@ import {
   type MeshEdgeData,
   type MeshLayout,
 } from "./simulation.js";
+import { planMeshTransition } from "./transition.js";
 
 export type MeshNodeData = {
   label: string;
@@ -54,6 +55,8 @@ export type MeshSnapshot = {
   pinned: string[];
   frozen: boolean;
   viewport?: Viewport;
+  // Each node's community when the positions were saved, so nodes that changed community since can move over.
+  communities?: Readonly<Record<string, string>>;
 };
 
 export type MeshInspection = {
@@ -186,6 +189,14 @@ export function readSavedMesh(key: string): MeshSnapshot | null {
       )
     )
       return null;
+    const c = saved.communities;
+    if (
+      c &&
+      (typeof c !== "object" ||
+        Array.isArray(c) ||
+        Object.values(c).some((name) => typeof name !== "string"))
+    )
+      delete saved.communities;
     const v = saved.viewport;
     if (v && !([v.x, v.y, v.zoom].every(Number.isFinite) && v.zoom > 0))
       delete saved.viewport;
@@ -347,6 +358,13 @@ export class MeshView {
   private fitted = true;
   // Set while a topology change waits for a loading snapshot; `before` is the last placed document.
   private pending: { before?: readonly MeshNode[] } | null = null;
+  // The communities and edges the engine last laid out; a topology change moves on from them.
+  private laidOut: {
+    group: Int32Array | null;
+    edges: readonly MeshEdge[];
+  } | null = null;
+  // Nodes excluded from their new community's outline while they travel.
+  private journey: Uint8Array | null = null;
   private lastSaved = "";
   private lastReported = "";
   private cleanup: (() => void)[] = [];
@@ -527,12 +545,13 @@ export class MeshView {
     this.engine.rearrange();
   }
 
-  // Writes live positions into the store, e.g. before fitting the view.
+  // Writes resting positions into the store, e.g. before fitting the view.
   flush() {
     clearTimeout(this.syncTimer);
     this.syncTimer = 0;
     this.lastSync = performance.now();
-    const { x, y, radius, ready } = this.engine;
+    const { radius, ready } = this.engine;
+    const { x, y } = this.engine.resting();
     if (!ready || this.pending || x.length !== this.nodes.length) return;
     let changed = false;
     const nodes = this.nodes.map((node, i) => {
@@ -555,8 +574,7 @@ export class MeshView {
     this.syncing = false;
   }
 
-  private positions() {
-    const { x, y } = this.engine;
+  private positions({ x, y }: Pick<MeshEngine, "x" | "y"> = this.engine) {
     return Object.fromEntries(
       this.nodes.map((n, i) => [
         n.id,
@@ -592,7 +610,14 @@ export class MeshView {
   snapshot(): MeshSnapshot | null {
     if (!this.placed()) return null;
     return {
-      positions: this.positions(),
+      positions: this.positions(this.engine.resting()),
+      communities: this.options.communities
+        ? Object.fromEntries(
+            this.nodes.flatMap(({ id }, i) =>
+              this.group[i] < 0 ? [] : [[id, this.groupNames[this.group[i]]]],
+            ),
+          )
+        : undefined,
       pinned: this.nodes.filter((n) => n.data.pinned).map((n) => n.id),
       frozen: this.options.frozen,
       viewport: this.store.getState().viewport,
@@ -819,6 +844,116 @@ export class MeshView {
     });
   }
 
+  // Moves a placed map on to its new communities, or returns null when it has none to move on from.
+  private planUpdate(
+    x: Float64Array,
+    y: Float64Array,
+    placed: Uint8Array,
+    pinned: Uint8Array,
+    saved: MeshSnapshot | null,
+  ) {
+    const { nodes, edges, group, es, et, engine, laidOut, journey } = this;
+    const n = nodes.length;
+    let before: Int32Array;
+    if (saved) {
+      const { communities } = saved;
+      if (!communities) return null;
+      const ids = new Map<string, number>();
+      before = Int32Array.from(nodes, ({ id }) => {
+        const name = Object.hasOwn(communities, id) ? communities[id] : null;
+        if (name === null) return -1;
+        if (!ids.has(name)) ids.set(name, ids.size);
+        return ids.get(name)!;
+      });
+    } else {
+      const old = laidOut?.group;
+      if (!old || !engine.ready) return null;
+      before = Int32Array.from(
+        nodes,
+        ({ id }) => old[engine.index.get(id) ?? -1] ?? -1,
+      );
+    }
+    let known = 0;
+    for (const p of placed) known += p;
+    // A mostly different map has too little to move on from.
+    if (known < n / 2) return null;
+
+    const hanging = new Uint8Array(n);
+    const inner: number[] = [];
+    edges.forEach(({ data }, k) => {
+      const a = es[k],
+        b = et[k];
+      if (a < 0 || b < 0 || data?.learned) return;
+      if (data?.kind !== "closest") inner.push(k);
+      else if (group[a] < 0) hanging[a] = 1;
+    });
+    const changed = new Set<number>();
+    if (!saved && laidOut!.edges !== edges) {
+      const strength = ({ data }: MeshEdge) =>
+        `${data?.kind ?? "mutual"} ${meshRanking(data)} ${meshSimilarity(data)}`;
+      const old = new Map(
+        laidOut!.edges.flatMap((edge) =>
+          edge.data?.learned
+            ? []
+            : [[`${edge.source}\n${edge.target}`, edge] as [string, MeshEdge]],
+        ),
+      );
+      const touch = (edge: MeshEdge, a?: number, b?: number) => {
+        if (a === undefined || b === undefined || !placed[a] || !placed[b])
+          return;
+        if (
+          edge.data?.kind !== "closest" &&
+          before[a] >= 0 &&
+          before[a] === before[b] &&
+          group[a] !== group[b]
+        )
+          return;
+        changed.add(a);
+        if (edge.data?.kind !== "closest") changed.add(b);
+      };
+      edges.forEach((edge, k) => {
+        if (edge.data?.learned || es[k] < 0 || et[k] < 0) return;
+        const key = `${edge.source}\n${edge.target}`;
+        const previous = old.get(key);
+        old.delete(key);
+        if (!previous || strength(previous) !== strength(edge))
+          touch(edge, es[k], et[k]);
+      });
+      if (old.size) {
+        const index = new Map(nodes.map(({ id }, i) => [id, i]));
+        for (const edge of old.values())
+          touch(edge, index.get(edge.source), index.get(edge.target));
+      }
+    }
+    const plan = planMeshTransition({
+      x,
+      y,
+      radius: this.radius,
+      group,
+      members: this.members,
+      before,
+      fresh: placed.map((p) => 1 - p),
+      pinned,
+      hanging,
+      travelling:
+        journey && engine.travelling && !saved
+          ? Uint8Array.from(
+              nodes,
+              ({ id }) => journey[engine.index.get(id) ?? -1] ?? 0,
+            )
+          : undefined,
+      links: {
+        source: Int32Array.from(inner, (k) => es[k]),
+        target: Int32Array.from(inner, (k) => et[k]),
+        weight: Float64Array.from(inner, (k) => meshRanking(edges[k].data)),
+      },
+      changed,
+      layout: this.options.layout,
+      padding: COMMUNITY_PADDING,
+    });
+    return { ...plan, hanging };
+  }
+
   // A restore overrides live and store positions; topology changes keep existing positions.
   private place(
     saved: MeshSnapshot | null,
@@ -828,8 +963,7 @@ export class MeshView {
   ) {
     const { nodes, edges, options, engine } = this;
     const previous = engine.index;
-    const oldX = engine.x;
-    const oldY = engine.y;
+    const { x: oldX, y: oldY } = this.engine.resting();
     this.build(nodes, edges);
     const n = nodes.length;
     const x = new Float64Array(n);
@@ -857,8 +991,8 @@ export class MeshView {
       if (useSaved) {
         [x[i], y[i]] = p;
       } else if (live && !moved) {
-        x[i] = oldX[old];
-        y[i] = oldY[old];
+        x[i] = pinned[i] ? engine.x[old] : oldX[old];
+        y[i] = pinned[i] ? engine.y[old] : oldY[old];
       } else if (moved || node.width !== undefined) {
         const width =
           node.width ??
@@ -907,10 +1041,45 @@ export class MeshView {
       this.store.setViewport(saved.viewport);
       this.fitted = true;
     } else if (fresh) this.fitted = false;
+
+    const plan =
+      options.communities && !scatter && n > 0
+        ? this.planUpdate(x, y, placed, pinned, restore ? saved : null)
+        : null;
+    // Nodes set off from where they are drawn right now; new ones appear in their place.
+    const animate =
+      plan && !restore && !options.frozen && !reducedMotion() && engine.ready;
+    let startX = plan?.x ?? x;
+    let startY = plan?.y ?? y;
+    if (animate) {
+      const live = (xs: Float64Array, to: Float64Array) =>
+        to.map((value, i) =>
+          placed[i] ? (xs[previous.get(nodes[i].id) ?? -1] ?? value) : value,
+        );
+      startX = live(engine.x, plan.x);
+      startY = live(engine.y, plan.y);
+    }
+    const transition =
+      animate &&
+      (plan.x.some(
+        (value, i) =>
+          Math.abs(value - startX[i]) > 0.05 ||
+          Math.abs(plan.y[i] - startY[i]) > 0.05,
+      ) ||
+        plan.wake.some((i) => placed[i] && !pinned[i] && plan.hanging[i]))
+        ? plan
+        : null;
+    this.journey = transition?.solo ?? null;
+    this.laidOut = { group: options.communities ? this.group : null, edges };
+    const repair = plan
+      ? [...new Set([...missing, ...plan.wake])]
+      : missing.length && (restore || (!fresh && missing.length <= 48))
+        ? missing
+        : [];
     engine.setGraph({
       ids: nodes.map((n) => n.id),
-      x,
-      y,
+      x: startX,
+      y: startY,
       radius: this.radius,
       group: this.group,
       neighborhood:
@@ -933,17 +1102,33 @@ export class MeshView {
       ),
       layout: options.layout,
       communities: options.communities,
-      preservePositions: !!saved && restore,
+      preservePositions: !!plan || (!!saved && restore),
       rearrange: scatter,
-      keepAlpha: !fresh && !restore,
-      reheat:
-        scatter || (saved && restore && !missing.length)
+      keepAlpha: !plan && !fresh && !restore,
+      reheat: plan
+        ? repair.length
+          ? 0.3
+          : 0
+        : scatter || (saved && restore && !missing.length)
           ? 0
           : (reheat ?? (before ? 0.45 : missing.length ? 0.3 : 0)),
-      local:
-        missing.length && (restore || (!fresh && missing.length <= 48))
-          ? missing
-          : undefined,
+      local: repair.length ? repair : undefined,
+      update: plan
+        ? {
+            moved: nodes.flatMap((_, i) =>
+              plan.x[i] !== x[i] || plan.y[i] !== y[i] ? [i] : [],
+            ),
+            restore,
+          }
+        : undefined,
+      transition: transition
+        ? {
+            x: transition.x,
+            y: transition.y,
+            hanging: transition.hanging,
+            wake: repair,
+          }
+        : undefined,
     });
     if (saved && nodes.some((node, i) => !!node.data.pinned !== !!pinned[i])) {
       this.syncing = true;
@@ -990,13 +1175,17 @@ export class MeshView {
     const before = this.nodes;
     this.nodes = nodes;
     if (this.syncing) return;
+    // Communities only take their names from `group`, so renaming one moves nothing.
+    const { communities, detectCommunities } = this.options;
     const nodesChanged =
       nodes.length !== before.length ||
       nodes.some(
         (n, i) =>
           n.id !== before[i].id ||
-          n.data.group !== before[i].data.group ||
-          n.data.community !== before[i].data.community,
+          (communities
+            ? !detectCommunities &&
+              n.data.community !== before[i].data.community
+            : n.data.group !== before[i].data.group),
       );
     const oldEdges = this.edges;
     this.edges = edges;
@@ -1020,6 +1209,7 @@ export class MeshView {
         !this.sameLayoutEdges(oldEdges, edges)
       )
         return this.place(snapshot ?? null, before);
+      if (this.laidOut) this.laidOut.edges = edges;
       this.indexEdges(this.engine.index, edges);
       [this.adjStart, this.adj] = this.adjacency(() => true);
       [this.shownStart, this.shown] = this.adjacency(
@@ -1044,7 +1234,11 @@ export class MeshView {
       )
         moved.push(i);
       if (node.data.label !== old.data.label) labels = true;
-      if (node.data.category !== old.data.category) categories = true;
+      if (
+        node.data.category !== old.data.category ||
+        node.data.group !== old.data.group
+      )
+        categories = true;
       if (node.data.scores !== old.data.scores) this.communities.invalidate();
     });
     if (labels || (this.options.match && !this.options.matches))
@@ -1056,9 +1250,12 @@ export class MeshView {
         Uint8Array.from(nodes, (n) => (n.data.pinned ? 1 : 0)),
       );
     if (moved.length) {
+      if (this.journey) this.communities.invalidate();
       // Undo, nudges and programmatic moves: positions arrive as top-left corners.
-      const x = this.engine.x.slice();
-      const y = this.engine.y.slice();
+      const resting = this.engine.resting();
+      const x = resting.x.slice();
+      const y = resting.y.slice();
+      this.journey = null;
       for (const i of moved) {
         const {
           position,
@@ -1164,6 +1361,10 @@ export class MeshView {
 
   private tick(settled: boolean) {
     this.invalidate();
+    if (this.journey && !this.engine.travelling) {
+      this.journey = null;
+      this.communities.invalidate();
+    }
     if (this.pending) return;
     this.trackReveal();
     this.follow(false);
@@ -2168,7 +2369,20 @@ export class MeshView {
 
   private regionInput() {
     const { nodes, edges, group, veil: hidden, radius, es, et, members } = this;
-    return { nodes, edges, group, hidden, radius, es, et, members };
+    const travelling = this.engine.travelling
+      ? (this.journey ?? undefined)
+      : undefined;
+    return {
+      nodes,
+      edges,
+      group,
+      hidden,
+      travelling,
+      radius,
+      es,
+      et,
+      members,
+    };
   }
 
   private drawRegions(
