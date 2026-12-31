@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Upload } from "lucide-react";
+import { Upload } from "../../icons/index.js";
 
 import { Button } from "../../cmp/button";
 

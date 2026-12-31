@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Undo2 } from "lucide-react";
+import { Undo2 } from "../../icons/index.js";
 
 import { Button } from "../../cmp/button";
 import { Textarea } from "../../cmp/textarea";

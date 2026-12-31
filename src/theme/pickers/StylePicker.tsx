@@ -9,7 +9,8 @@ import {
 import { Input } from "../../cmp/input";
 import { Label } from "../../cmp/label";
 import { LabeledSwitch } from "../../cmp/settings-fields";
-import { useNonaniumSettings } from "../../settings";
+import { Tabs, TabsList, TabsTrigger } from "../../cmp/tabs";
+import { useNonaniumSettings, type IconSet } from "../../settings";
 import {
   Select,
   SelectContent,
@@ -125,6 +126,21 @@ export function ThemeCustomizer() {
       <section className="flex min-w-0 flex-col gap-4">
         <h2 className="font-heading font-semibold">Mode</h2>
         <PolarityPicker />
+      </section>
+
+      <section className="flex min-w-0 flex-col gap-4">
+        <h2 className="font-heading font-semibold">Icons</h2>
+        <Tabs
+          value={settings.iconSet ?? "lucide"}
+          onValueChange={(value) =>
+            updateSettings({ iconSet: value as IconSet })
+          }
+        >
+          <TabsList>
+            <TabsTrigger value="lucide">Lucide</TabsTrigger>
+            <TabsTrigger value="pierre">Pierre</TabsTrigger>
+          </TabsList>
+        </Tabs>
       </section>
 
       <section className="flex min-w-0 flex-col gap-4">

@@ -5,12 +5,12 @@ import { useEffect, useRef } from "react";
 import { Toaster as Sonner, useSonner, type ToasterProps } from "sonner";
 import { useInteractionSound } from "../sounds";
 import {
-  CircleCheckIcon,
-  InfoIcon,
-  TriangleAlertIcon,
-  OctagonXIcon,
-  Loader2Icon,
-} from "lucide-react";
+  CircleCheck,
+  Info,
+  LoaderCircle,
+  OctagonX,
+  TriangleAlert,
+} from "../icons/index.js";
 
 const Toaster = ({ ...props }: ToasterProps) => {
   const { resolvedPolarity } = useTheme();
@@ -48,11 +48,11 @@ const Toaster = ({ ...props }: ToasterProps) => {
         left: "max(1rem, var(--ui-safe-area-right), var(--ui-safe-area-left))",
       }}
       icons={{
-        success: <CircleCheckIcon className="size-4" />,
-        info: <InfoIcon className="size-4" />,
-        warning: <TriangleAlertIcon className="size-4" />,
-        error: <OctagonXIcon className="size-4" />,
-        loading: <Loader2Icon className="size-4 animate-spin" />,
+        success: <CircleCheck className="size-4" />,
+        info: <Info className="size-4" />,
+        warning: <TriangleAlert className="size-4" />,
+        error: <OctagonX className="size-4" />,
+        loading: <LoaderCircle className="size-4 animate-spin" />,
       }}
       style={
         {

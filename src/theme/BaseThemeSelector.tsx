@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Plus, Trash2, Upload } from "lucide-react";
+import { Download, Plus, Trash2, Upload } from "../icons/index.js";
 
 import {
   AlertDialog,

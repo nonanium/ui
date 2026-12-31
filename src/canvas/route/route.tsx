@@ -5,7 +5,7 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from "react";
-import { FolderOpen, Plus, Trash2 } from "lucide-react";
+import { FolderOpen, Plus, Trash2 } from "../../icons/index.js";
 
 import { Button } from "../../cmp/button.js";
 import { Input } from "../../cmp/input.js";

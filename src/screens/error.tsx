@@ -1,4 +1,4 @@
-import { GlobeOff } from "lucide-react";
+import { GlobeOff } from "../icons/index.js";
 import { createContext, useContext, type ReactNode } from "react";
 import { Button } from "../cmp/button";
 import { cn } from "../lib/utils";

@@ -1,4 +1,4 @@
-import { Maximize, Minus, X } from "lucide-react";
+import { Maximize, Minus, X } from "./icons/index.js";
 import { Button, buttonVariants } from "./cmp/button";
 
 import { cn } from "./lib/utils";

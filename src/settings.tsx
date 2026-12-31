@@ -11,7 +11,10 @@ import type { SoundConfig } from "./sounds";
 
 export type NonaniumStorage = Pick<Storage, "getItem" | "setItem">;
 
+export type IconSet = "lucide" | "pierre";
+
 export type NonaniumSettings = {
+  iconSet?: IconSet;
   sounds?: SoundConfig;
   locale?: string;
   timeZone?: string;
@@ -32,12 +35,15 @@ const SettingsContext = createContext<{
 
 export function NonaniumSettingsProvider({
   children,
+  defaults,
   settings,
   onSettingsChange,
   storage,
   storageKey = "nonanium-ui",
 }: {
   children: ReactNode;
+  /** Used until the user changes a setting. */
+  defaults?: NonaniumSettings;
   settings?: NonaniumSettings;
   onSettingsChange?: (settings: NonaniumSettings) => void;
   storage?: NonaniumStorage;
@@ -54,8 +60,8 @@ export function NonaniumSettingsProvider({
     }
   });
   const resolved = useMemo(
-    () => ({ ...stored, ...settings }),
-    [stored, settings],
+    () => ({ ...defaults, ...stored, ...settings }),
+    [defaults, stored, settings],
   );
   const updateSettings = useCallback(
     (update: Partial<NonaniumSettings>) => {

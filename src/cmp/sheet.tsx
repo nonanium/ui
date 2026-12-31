@@ -5,7 +5,7 @@ import { Dialog as SheetPrimitive } from "@base-ui/react/dialog";
 
 import { cn } from "../lib/utils";
 import { Button } from "./button";
-import { XIcon } from "lucide-react";
+import { X } from "../icons/index.js";
 import { OverlayContext, useOverlayRoot } from "../hooks/use-overlay-back";
 
 function Sheet({ ...props }: SheetPrimitive.Root.Props) {
@@ -76,7 +76,7 @@ function SheetContent({
               />
             }
           >
-            <XIcon />
+            <X />
             <span className="sr-only">Close</span>
           </SheetPrimitive.Close>
         )}

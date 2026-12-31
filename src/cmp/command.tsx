@@ -13,7 +13,7 @@ import {
 } from "./dialog";
 import { InputGroup, InputGroupAddon } from "./input-group";
 import type { ControlVariant } from "./control-variants";
-import { SearchIcon, CheckIcon } from "lucide-react";
+import { Check, Search } from "../icons/index.js";
 
 function Command({
   className,
@@ -86,7 +86,7 @@ function CommandInput({
           {...props}
         />
         <InputGroupAddon>
-          <SearchIcon className="size-4 shrink-0" />
+          <Search className="size-4 shrink-0" />
         </InputGroupAddon>
       </InputGroup>
     </div>
@@ -166,7 +166,7 @@ function CommandItem({
       {...props}
     >
       {children}
-      <CheckIcon className="ml-auto opacity-0 group-has-data-[slot=command-shortcut]/command-item:hidden group-data-[checked=true]/command-item:opacity-100" />
+      <Check className="ml-auto opacity-0 group-has-data-[slot=command-shortcut]/command-item:hidden group-data-[checked=true]/command-item:opacity-100" />
     </CommandPrimitive.Item>
   );
 }

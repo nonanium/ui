@@ -17,7 +17,7 @@ import {
   RotateCcw,
   Settings2,
   Shuffle,
-} from "lucide-react";
+} from "../../icons/index.js";
 
 import { Button } from "../../cmp/button.js";
 import { NativeSelect, NativeSelectOption } from "../../cmp/native-select.js";

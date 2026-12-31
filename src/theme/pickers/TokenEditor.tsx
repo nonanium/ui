@@ -1,5 +1,11 @@
 import { useEffect, useId, useState } from "react";
-import { ChevronDown, Plus, RotateCcw, TriangleAlert, X } from "lucide-react";
+import {
+  ChevronDown,
+  Plus,
+  RotateCcw,
+  TriangleAlert,
+  X,
+} from "../../icons/index.js";
 
 import { Button } from "../../cmp/button";
 import { Input } from "../../cmp/input";

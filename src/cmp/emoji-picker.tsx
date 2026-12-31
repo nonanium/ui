@@ -17,17 +17,17 @@ import {
     ChevronDown,
     Flag,
     Flower2,
+    Hand,
     Hash,
     Lamp,
     Plane,
     Search,
-    Hand,
     Smile,
     SmilePlus,
     Trophy,
     Utensils,
     X,
-} from "lucide-react";
+} from "../icons/index.js";
 
 import { cn } from "../lib/utils";
 import Emoji from "../markdown/emoji/emoji";

@@ -1,10 +1,10 @@
 import {
   CircleCheck,
   Info,
-  Loader2,
+  LoaderCircle,
   OctagonX,
   TriangleAlert,
-} from "lucide-react";
+} from "../icons/index.js";
 import { toast, type ExternalToast, type ToasterProps } from "sonner";
 import { Toaster } from "./sonner";
 
@@ -30,7 +30,7 @@ export function NotificationToaster(props: Omit<ToasterProps, "id">) {
         error: <OctagonX className="size-6" />,
         info: <Info className="size-6" />,
         warning: <TriangleAlert className="size-6" />,
-        loading: <Loader2 className="size-6 animate-spin" />,
+        loading: <LoaderCircle className="size-6 animate-spin" />,
         ...props.icons,
       }}
       toastOptions={{
