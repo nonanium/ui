@@ -212,13 +212,6 @@ export function planMeshTransition({
   // Communities whose outline may need more room than before.
   const grown = new Set<number>();
 
-  const wakeAround = (list: number[], g: number) => {
-    for (const i of list) {
-      wake.add(i);
-      for (let p = start[i]; p < start[i + 1]; p++)
-        if (group[linked[p]] === g) wake.add(linked[p]);
-    }
-  };
   const wakeAll = (g: number) => {
     for (const i of members[g]) wake.add(i);
   };
@@ -279,7 +272,8 @@ export function planMeshTransition({
       grown.add(g);
     } else {
       land(incoming, g);
-      wakeAround(incoming, g);
+      // Only the arrivals settle, so the songs already here keep their places.
+      for (const i of incoming) wake.add(i);
       // A landing spot can lie a little outside the outline.
       if (incoming.length) {
         box = boxOf(list)!;
