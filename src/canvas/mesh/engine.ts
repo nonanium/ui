@@ -29,6 +29,15 @@ export type MeshGraphInput = {
   rearrange?: boolean;
   // Indices to repair locally instead of reheating the whole map.
   local?: number[];
+  // Where every node travels from `x` and `y`, and the nodes that settle once they arrive.
+  transition?: {
+    x: Float64Array;
+    y: Float64Array;
+    hanging?: Uint8Array;
+    wake: number[];
+  };
+  // Placed updates repair locally; a restore may also need to reattach saved strays.
+  update?: { moved: number[]; restore: boolean };
 };
 
 const MAX_HELPERS = 3;
@@ -47,6 +56,9 @@ export class MeshEngine {
   ready = false;
   // True while a rearrange streams groups in; they can be drawn but not yet touched.
   placing = false;
+  get travelling() {
+    return !!this.graph?.transition;
+  }
   // Changes with every rearrange; `revealed` lists its placed nodes in appearance order.
   placement = 0;
   revealed: number[] = [];
@@ -270,6 +282,7 @@ export class MeshEngine {
     if (data.revealed) for (const i of data.revealed) this.revealed.push(i);
     this.placing = data.placing;
     this.ready = !data.placing;
+    if (!data.travelling && this.graph) this.graph.transition = undefined;
     this.settled = data.settled;
     if (data.settled)
       for (const [index, { released }] of this.held)
@@ -364,7 +377,34 @@ export class MeshEngine {
     });
   }
 
+  // Snapshots pair the new topology with the destination, not a frame halfway there.
+  resting() {
+    const transition = this.graph?.transition;
+    if (!transition) return { x: this.x, y: this.y };
+    const { x, y, hanging } = transition;
+    const pick = (to: Float64Array, live: Float64Array) =>
+      to.map((value, i) => (hanging?.[i] ? live[i] : value));
+    return { x: pick(x, this.x), y: pick(y, this.y) };
+  }
+
+  private finishTransition(pins?: Uint8Array) {
+    if (!this.graph?.transition) return;
+    const { x, y } = this.resting();
+    for (let i = 0; pins && i < pins.length; i++) {
+      if (!pins[i]) continue;
+      x[i] = this.x[i];
+      y[i] = this.y[i];
+    }
+    this.x = x;
+    this.y = y;
+    this.graph.transition = undefined;
+    this.revision++;
+    this.geometry++;
+    return { x, y };
+  }
+
   setLayout(layout: MeshLayout, reheat: number) {
+    this.finishTransition();
     if (this.graph) Object.assign(this.graph, { layout, reheat });
     this.send({ type: "layout", layout, reheat });
   }
@@ -378,8 +418,9 @@ export class MeshEngine {
   }
 
   setPins(pinned: Uint8Array) {
+    const position = this.finishTransition(pinned);
     if (this.graph) this.graph.pinned = pinned;
-    this.send({ type: "pins", pinned });
+    this.send({ type: "pins", pinned, position });
   }
 
   setPositions(x: Float64Array, y: Float64Array, local: number[] | null) {
@@ -390,12 +431,24 @@ export class MeshEngine {
     this.geometry++;
     this.revision++;
     if (this.graph)
-      Object.assign(this.graph, { local: local ?? undefined, reheat: 0.3 });
-    this.send({ type: "positions", x, y, local, reheat: 0.3 });
+      Object.assign(this.graph, {
+        local: local ?? undefined,
+        reheat: 0.3,
+        transition: undefined,
+        update: undefined,
+      });
+    this.send({
+      type: "positions",
+      x: x.slice(),
+      y: y.slice(),
+      local,
+      reheat: 0.3,
+    });
   }
 
   drag(index: number, x: number, y: number, start: boolean, still: boolean) {
     this.interpolate(Infinity);
+    this.finishTransition();
     this.x[index] = x;
     this.y[index] = y;
     this.geometry++;
@@ -414,6 +467,7 @@ export class MeshEngine {
   ) {
     if (start) {
       this.interpolate(Infinity);
+      this.finishTransition();
       this.lastSample = 0;
       this.revision++;
     }
@@ -450,6 +504,7 @@ export class MeshEngine {
   }
 
   rearrange() {
+    this.finishTransition();
     this.blend = undefined;
     this.ready = false;
     this.placing = false;
@@ -466,7 +521,10 @@ export class MeshEngine {
   }
 
   freeze(frozen: boolean) {
-    if (frozen) this.interpolate(Infinity);
+    if (frozen) {
+      this.interpolate(Infinity);
+      this.finishTransition();
+    }
     this.frozen = frozen;
     this.send({ type: "freeze", frozen });
   }

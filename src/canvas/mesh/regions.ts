@@ -481,6 +481,8 @@ type RegionInput = {
   edges: readonly CanvasEdge<MeshEdgeData>[];
   group: Int32Array;
   hidden: Uint8Array;
+  // Nodes on their way to their community, which its outline leaves out until they arrive.
+  travelling?: Uint8Array;
   radius: Float64Array;
   es: Int32Array;
   et: Int32Array;
@@ -531,7 +533,17 @@ export class CommunityRegions {
     zoom: number,
     far: boolean,
     engine: MeshEngine,
-    { nodes, group, hidden, radius, es, et, edges, members }: RegionInput,
+    {
+      nodes,
+      group,
+      hidden,
+      travelling,
+      radius,
+      es,
+      et,
+      edges,
+      members,
+    }: RegionInput,
     radar: boolean,
     overview: boolean,
   ) {
@@ -592,7 +604,7 @@ export class CommunityRegions {
         for (const i of list) {
           this.lastX[i] = engine.x[i];
           this.lastY[i] = engine.y[i];
-          if (hidden[i]) continue;
+          if (hidden[i] || travelling?.[i]) continue;
           this.xs[count] = engine.x[i];
           this.ys[count] = engine.y[i];
           this.rs[count++] = radius[i];
@@ -619,7 +631,7 @@ export class CommunityRegions {
       this.loose = overview ? new Path2D() : null;
       if (this.loose)
         group.forEach((g, i) => {
-          if (g < 0 && !hidden[i]) {
+          if ((g < 0 || travelling?.[i]) && !hidden[i]) {
             const x = engine.x[i],
               y = engine.y[i],
               r = radius[i];
