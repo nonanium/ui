@@ -6,6 +6,10 @@ pnpm install https://github.com/nonanium/ui/releases/latest/download/nonanium-ui
 
 To use `@nonanium/ui/excalidraw`, also install its optional peer dependency `@excalidraw/excalidraw`.
 
+## Icons
+
+Import icons from `@nonanium/ui/icons`. They use Lucide's names and draw either Lucide or Pierre, whichever `settings.iconSet` says. `ThemeCustomizer` has the switch, or call `updateSettings({ iconSet: "pierre" })`. Pass `defaults={{ iconSet: "pierre" }}` to `NonaniumSettingsProvider` to start with Pierre. Lucide is the default. Icons Pierre doesn't have are drawn to match in `src/icons/drawn.tsx`.
+
 ## Free-form graphs
 
 Use `Canvas` from `@nonanium/ui/canvas` for graphs that don't compile. See the [interactive example](apps/showcase/src/CanvasShowcase.tsx). Route keeps its own typed connections and cycle checks.

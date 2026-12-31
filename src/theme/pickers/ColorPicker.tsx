@@ -1,5 +1,5 @@
 import { useState, type PointerEvent, type ReactNode } from "react";
-import { RotateCcw } from "lucide-react";
+import { RotateCcw } from "../../icons/index.js";
 
 import { Button } from "../../cmp/button.js";
 import { Input } from "../../cmp/input.js";

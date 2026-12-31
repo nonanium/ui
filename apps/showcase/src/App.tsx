@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Blocks, Home, Palette, Settings } from "lucide-react";
+import { Blocks, House, Palette, Settings } from "@nonanium/ui/icons";
 import {
   Button,
   Card,
@@ -51,7 +51,7 @@ import { SettingsShowcase } from "./SettingsShowcase";
 import { EmojiPickerShowcase } from "./EmojiPickerShowcase";
 
 const navigation = [
-  { label: "Banana", icon: Home, variant: "default" },
+  { label: "Banana", icon: House, variant: "default" },
   { label: "Orange", icon: Blocks, variant: "default" },
   { label: "Apple", icon: Palette, variant: "outline" },
   { label: "Kiwi", icon: Settings, variant: "secondary" },

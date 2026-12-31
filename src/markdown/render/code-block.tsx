@@ -1,5 +1,5 @@
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy } from "../../icons/index.js";
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 

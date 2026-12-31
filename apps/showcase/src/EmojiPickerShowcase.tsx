@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Blocks } from "lucide-react";
+import { Blocks } from "@nonanium/ui/icons";
 import { Button, EmojiPicker } from "@nonanium/ui";
 import { createEmojiRegistry, Emoji } from "@nonanium/ui/markdown";
 

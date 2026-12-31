@@ -4,7 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 
 import { cn } from "../lib/utils";
 import { controlVariantClasses } from "./control-variants";
-import { MinusIcon } from "lucide-react";
+import { Minus } from "../icons/index.js";
 
 function InputOTP({
   className,
@@ -88,7 +88,7 @@ function InputOTPSeparator({ ...props }: React.ComponentProps<"div">) {
       role="separator"
       {...props}
     >
-      <MinusIcon />
+      <Minus />
     </div>
   );
 }

@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { ChevronDown, ChevronUp, Copy, Plus, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Plus,
+  Trash2,
+} from "../../icons/index.js";
 
 import { Button } from "../../cmp/button";
 import {

@@ -1,5 +1,5 @@
 import type { HTMLAttributes, ReactNode } from "react";
-import { Maximize, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
+import { Maximize, Redo2, Undo2, ZoomIn, ZoomOut } from "../icons/index.js";
 
 import { Button } from "../cmp/button.js";
 import { Separator } from "../cmp/separator.js";

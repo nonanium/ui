@@ -4,7 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 
 import { cn } from "../lib/utils.js";
 import { controlVariantClasses } from "./control-variants.js";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDown } from "../icons/index.js";
 
 const nativeSelectVariants = cva(
   "h-8 w-full min-w-0 appearance-none rounded-lg border-0! py-1 pr-8 pl-2.5 text-sm transition-colors outline-none select-none selection:bg-primary selection:text-primary-foreground placeholder:text-muted-foreground disabled:pointer-events-none disabled:cursor-not-allowed aria-invalid:ring-3 aria-invalid:ring-destructive/20 data-[size=sm]:h-7 data-[size=sm]:rounded-[min(var(--radius-md),10px)] data-[size=sm]:py-0.5 dark:aria-invalid:ring-destructive/40",
@@ -48,7 +48,7 @@ function NativeSelect({
           if (!event.defaultPrevented && !props.disabled) play("snap");
         }}
       />
-      <ChevronDownIcon
+      <ChevronDown
         className="pointer-events-none absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground select-none"
         aria-hidden="true"
         data-slot="native-select-icon"

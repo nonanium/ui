@@ -2,14 +2,14 @@ import { createElement } from "react";
 import {
   ArrowDownUp,
   Database,
-  Filter,
+  Funnel,
   GitBranch,
   Hash,
   ListEnd,
   Merge,
   Scissors,
   TableProperties,
-} from "lucide-react";
+} from "../../icons/index.js";
 
 import { luaString, sqlIdentifier, sqlLiteral } from "./targets.js";
 import type { RouteParamDef, RoutePart } from "./types.js";
@@ -87,10 +87,10 @@ export const dataflowParts: RoutePart[] = [
   },
   {
     type: "filter",
-    label: "Filter",
+    label: "Funnel",
     category: "Transform",
     description: "Keep rows matching a condition.",
-    icon: icon(Filter),
+    icon: icon(Funnel),
     inputs: [rows],
     outputs: [out],
     params: condition,
