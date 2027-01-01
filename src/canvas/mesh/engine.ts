@@ -1,6 +1,7 @@
 import { COMMUNITY_PADDING } from "./regions.js";
 import {
   meshRuntime,
+  type MeshRelations,
   type MeshRuntimeMessage,
   type MeshRuntimeScope,
 } from "./runtime.js";
@@ -23,6 +24,7 @@ export type MeshGraphInput = {
   lback: Uint8Array;
   layout: MeshLayout;
   communities: boolean;
+  relations?: MeshRelations;
   preservePositions?: boolean;
   reheat?: number;
   keepAlpha?: boolean;
@@ -407,6 +409,14 @@ export class MeshEngine {
     this.finishTransition();
     if (this.graph) Object.assign(this.graph, { layout, reheat });
     this.send({ type: "layout", layout, reheat });
+  }
+
+  // Takes effect with the next placement, so nothing moves until then.
+  setRelations(relations?: MeshRelations) {
+    if (this.graph) this.graph.relations = relations;
+    const { settled } = this;
+    this.send({ type: "relations", relations });
+    this.settled = settled;
   }
 
   setRadius(radius: Float64Array) {

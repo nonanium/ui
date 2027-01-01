@@ -58,10 +58,12 @@ export {
   type MeshDrawFrame,
   type MeshGraphHandle,
   type MeshGraphProps,
+  type MeshGroupLink,
   type MeshInspection,
   type MeshLine,
   type MeshNode,
   type MeshNodeData,
+  type MeshOverview,
   type MeshSnapshot,
 } from "./mesh/mesh.js";
 export {
