@@ -13,6 +13,7 @@ import {
 } from "./regions.js";
 import {
   meshHash,
+  meshPulls,
   meshRadius,
   meshRanking,
   meshSimilarity,
@@ -21,6 +22,33 @@ import {
   type MeshLayout,
 } from "./simulation.js";
 import { planMeshTransition } from "./transition.js";
+
+// A segment meets the viewport if its parameter intervals for both axes overlap.
+function inViewport(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+) {
+  const dx = bx - ax,
+    dy = by - ay;
+  if ((!dx && (ax < left || ax > right)) || (!dy && (ay < top || ay > bottom)))
+    return false;
+  const x = dx > 0 ? left : right,
+    y = dy > 0 ? top : bottom;
+  return (
+    Math.max(0, dx ? (x - ax) / dx : 0, dy ? (y - ay) / dy : 0) <=
+    Math.min(
+      1,
+      dx ? (left + right - x - ax) / dx : 1,
+      dy ? (top + bottom - y - ay) / dy : 1,
+    )
+  );
+}
 
 export type MeshNodeData = {
   label: string;
@@ -64,6 +92,9 @@ export type MeshInspection = {
   positions: Record<string, [number, number]>;
   viewport: Viewport;
 };
+
+// A drawn line in world space, with every edge it stands for.
+export type MeshLine = { from: Point; to: Point; edges: MeshEdge[] };
 
 // World-space drawing context for overlays; `layer` is "under" (below the dots) or "over".
 export type MeshDrawFrame = {
@@ -346,6 +377,8 @@ export class MeshView {
     links: CommunityRegions["links"];
     frames: { region: Region; dx: number; dy: number }[];
     segments: number[];
+    pairs: number[];
+    indices: Map<number, number>;
   } | null = null;
   private rings: number[] = [];
   private frame = 0;
@@ -664,13 +697,109 @@ export class MeshView {
   }
 
   // Nodes of the community whose outline is under a client (viewport) point.
-  communityAt(clientX: number, clientY: number) {
+  communityAt(clientX: number, clientY: number, includeMerged = false) {
     if (!this.placed() || !this.options.communities) return null;
     const groups = this.regionAt(this.local({ clientX, clientY }))?.region
       .groups;
-    return groups?.length === 1
-      ? this.members[groups[0]].map((i) => this.nodes[i])
+    return groups && (includeMerged || groups.length === 1)
+      ? groups.flatMap((g) => this.members[g].map((i) => this.nodes[i]))
       : null;
+  }
+
+  // The lines on screen; zoomed out, one line can stand for many edges.
+  lines(): MeshLine[] {
+    if (!this.drawable()) return [];
+    const { edges, es, et, group, veil, overview } = this;
+    const { x, y } = this.engine;
+    const {
+      size,
+      viewport: { x: vx, y: vy, zoom },
+    } = this.store.getState();
+    if (!size.width || !size.height) return [];
+    const left = -vx / zoom,
+      top = -vy / zoom;
+    const right = (size.width - vx) / zoom,
+      bottom = (size.height - vy) / zoom;
+    const visible = (k: number) =>
+      es[k] >= 0 &&
+      et[k] >= 0 &&
+      !veil[es[k]] &&
+      !veil[et[k]] &&
+      edges[k].data?.shown !== false;
+    const lines: MeshLine[] = [];
+    const add = (
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number,
+      edges: MeshEdge[],
+    ) => {
+      if (inViewport(ax, ay, bx, by, left, top, right, bottom))
+        lines.push({ from: { x: ax, y: ay }, to: { x: bx, y: by }, edges });
+    };
+    const links = this.options.focus ? null : this.neighborhoodLinks;
+    const bundled = !overview && zoom < NEIGHBORHOOD_DETAIL;
+    for (const k of this.drawnEdges) {
+      if (!visible(k)) continue;
+      const a = es[k],
+        b = et[k];
+      const represented = bundled ? undefined : links?.representatives.get(k);
+      add(
+        x[a],
+        y[a],
+        x[b],
+        y[b],
+        represented?.filter(visible).map((e) => edges[e]) ?? [edges[k]],
+      );
+    }
+    if (overview)
+      this.communities.hairSegments.forEach((value, i, segments) => {
+        if (i % 5 === 0 && visible(value))
+          add(
+            segments[i + 1],
+            segments[i + 2],
+            segments[i + 3],
+            segments[i + 4],
+            [edges[value]],
+          );
+      });
+    if (links && bundled)
+      this.visitNeighborhoodSegments(
+        zoom,
+        left - 40 / zoom,
+        top - 40 / zoom,
+        right + 40 / zoom,
+        bottom + 40 / zoom,
+        (ax, ay, bx, by, bundle) => {
+          const represented = bundle.filter(visible).map((k) => edges[k]);
+          if (represented.length) add(ax, ay, bx, by, represented);
+        },
+      );
+
+    if (!overview && !this.linksRegions(zoom)) return lines;
+    const { segments, pairs, indices } = this.regionLinkSegments();
+    const stride = this.communities.displayed.length;
+    const between = new Map<number, MeshEdge[]>(pairs.map((key) => [key, []]));
+    edges.forEach((edge, k) => {
+      if (!visible(k)) return;
+      const i = indices.get(group[es[k]]),
+        j = indices.get(group[et[k]]);
+      if (i === undefined || j === undefined || i === j) return;
+      between.get(Math.min(i, j) * stride + Math.max(i, j))?.push(edge);
+    });
+    pairs.forEach((key, i) => {
+      const p = i * 5,
+        represented = between.get(key)!;
+      if (represented.length)
+        add(
+          segments[p],
+          segments[p + 1],
+          segments[p + 2],
+          segments[p + 3],
+          represented,
+        );
+    });
+    return lines;
   }
 
   // Keeps the followed node centred while it moves.
@@ -750,7 +879,9 @@ export class MeshView {
       });
       this.groupNames = [...groupIndex.keys()];
     }
-    [this.adjStart, this.adj] = this.adjacency(() => true);
+    [this.adjStart, this.adj] = this.adjacency(
+      (k) => edges[k].data?.pull !== false,
+    );
     [this.shownStart, this.shown] = this.adjacency(
       (k) => edges[k].data?.shown !== false,
     );
@@ -883,7 +1014,7 @@ export class MeshView {
     edges.forEach(({ data }, k) => {
       const a = es[k],
         b = et[k];
-      if (a < 0 || b < 0 || data?.learned) return;
+      if (a < 0 || b < 0 || !meshPulls(data)) return;
       if (data?.kind !== "closest") inner.push(k);
       else if (group[a] < 0) hanging[a] = 1;
     });
@@ -893,9 +1024,9 @@ export class MeshView {
         `${data?.kind ?? "mutual"} ${meshRanking(data)} ${meshSimilarity(data)}`;
       const old = new Map(
         laidOut!.edges.flatMap((edge) =>
-          edge.data?.learned
-            ? []
-            : [[`${edge.source}\n${edge.target}`, edge] as [string, MeshEdge]],
+          meshPulls(edge.data)
+            ? [[`${edge.source}\n${edge.target}`, edge] as [string, MeshEdge]]
+            : [],
         ),
       );
       const touch = (edge: MeshEdge, a?: number, b?: number) => {
@@ -912,7 +1043,7 @@ export class MeshView {
         if (edge.data?.kind !== "closest") changed.add(b);
       };
       edges.forEach((edge, k) => {
-        if (edge.data?.learned || es[k] < 0 || et[k] < 0) return;
+        if (!meshPulls(edge.data) || es[k] < 0 || et[k] < 0) return;
         const key = `${edge.source}\n${edge.target}`;
         const previous = old.get(key);
         old.delete(key);
@@ -1028,7 +1159,7 @@ export class MeshView {
     const links = edges
       .map((_, k) => k)
       .filter(
-        (k) => this.es[k] >= 0 && this.et[k] >= 0 && !edges[k].data?.learned,
+        (k) => this.es[k] >= 0 && this.et[k] >= 0 && meshPulls(edges[k].data),
       );
     const fresh = previous.size === 0;
     const scatter =
@@ -1150,10 +1281,10 @@ export class MeshView {
     before: readonly MeshEdge[],
     after: readonly MeshEdge[],
   ) {
-    const analytical = before.filter((edge) => !edge.data?.learned);
+    const analytical = before.filter((edge) => meshPulls(edge.data));
     let i = 0;
     for (const edge of after) {
-      if (edge.data?.learned) continue;
+      if (!meshPulls(edge.data)) continue;
       const previous = analytical[i++];
       if (
         !previous ||
@@ -1211,7 +1342,9 @@ export class MeshView {
         return this.place(snapshot ?? null, before);
       if (this.laidOut) this.laidOut.edges = edges;
       this.indexEdges(this.engine.index, edges);
-      [this.adjStart, this.adj] = this.adjacency(() => true);
+      [this.adjStart, this.adj] = this.adjacency(
+        (k) => edges[k].data?.pull !== false,
+      );
       [this.shownStart, this.shown] = this.adjacency(
         (k) => edges[k].data?.shown !== false,
       );
@@ -1781,6 +1914,11 @@ export class MeshView {
     this.invalidate();
   }
 
+  // One line stands for all edges between two communities until the map is close.
+  private linksRegions(zoom: number) {
+    return this.options.communities && !this.options.focus && zoom < 1.15;
+  }
+
   private overviewAt(zoom: number) {
     return (
       (this.options.communities
@@ -1888,8 +2026,8 @@ export class MeshView {
       (width - vx) / zoom,
       (height - vy) / zoom,
     );
-    if (options.communities && !options.focus && zoom < 1.15)
-      this.drawRegionLinks(zoom, true);
+    const linked = this.linksRegions(zoom);
+    if (linked) this.drawRegionLinks(zoom, true);
 
     const margin = 40 / zoom;
     const left = -vx / zoom - margin;
@@ -2006,9 +2144,7 @@ export class MeshView {
       )
         continue;
       if (
-        options.communities &&
-        !options.focus &&
-        zoom < 1.15 &&
+        linked &&
         this.group[a] >= 0 &&
         this.group[b] >= 0 &&
         this.group[a] !== this.group[b] &&
@@ -2447,14 +2583,21 @@ export class MeshView {
     }
   }
 
-  private drawNeighborhoodLinks(
+  private visitNeighborhoodSegments(
     zoom: number,
     left: number,
     top: number,
     right: number,
     bottom: number,
+    visit: (
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number,
+      bundle: number[],
+    ) => void,
   ) {
-    const { ctx, engine } = this;
+    const { engine } = this;
     const { bundles } = this.neighborhoodLinks!;
     if (!bundles.length) return;
     if (engine.geometry !== this.bundleGeometry) {
@@ -2480,11 +2623,9 @@ export class MeshView {
         };
       });
     }
-    ctx.strokeStyle = this.colors.get("var(--muted-foreground)");
-    ctx.globalAlpha = 0.58;
-    for (const pair of bundles) {
-      const a = this.neighborhoodCenters[pair.a],
-        b = this.neighborhoodCenters[pair.b];
+    for (const { a: from, b: to, edges: bundle } of bundles) {
+      const a = this.neighborhoodCenters[from],
+        b = this.neighborhoodCenters[to];
       if (!a.count || !b.count) continue;
       const ax = a.x + (engine.groupX[a.group] ?? 0) - a.dx;
       const ay = a.y + (engine.groupY[a.group] ?? 0) - a.dy;
@@ -2503,18 +2644,48 @@ export class MeshView {
       if (length * zoom < 10) continue;
       const start = Math.min(0.28, (12 * Math.sqrt(a.count)) / length);
       const end = Math.min(0.28, (12 * Math.sqrt(b.count)) / length);
-      ctx.lineWidth = Math.min(3.5, 0.85 + Math.log2(pair.count) * 0.55) / zoom;
-      ctx.beginPath();
-      ctx.moveTo(ax + dx * start, ay + dy * start);
-      ctx.lineTo(bx - dx * end, by - dy * end);
-      ctx.stroke();
+      visit(
+        ax + dx * start,
+        ay + dy * start,
+        bx - dx * end,
+        by - dy * end,
+        bundle,
+      );
     }
+  }
+
+  private drawNeighborhoodLinks(
+    zoom: number,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ) {
+    const { ctx } = this;
+    if (!this.neighborhoodLinks!.bundles.length) return;
+    ctx.strokeStyle = this.colors.get("var(--muted-foreground)");
+    ctx.globalAlpha = 0.58;
+    this.visitNeighborhoodSegments(
+      zoom,
+      left,
+      top,
+      right,
+      bottom,
+      (ax, ay, bx, by, bundle) => {
+        ctx.lineWidth =
+          Math.min(3.5, 0.85 + Math.log2(bundle.length) * 0.55) / zoom;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+      },
+    );
     ctx.globalAlpha = 1;
   }
 
   private drawRegionLinks(zoom: number, detail: boolean) {
     const { ctx } = this;
-    const segments = this.regionLinkSegments();
+    const { segments } = this.regionLinkSegments();
     ctx.globalAlpha = detail ? 0.27 : 0.58;
     ctx.strokeStyle = this.colors.get(backboneColor);
     for (let p = 0; p < segments.length; p += 5) {
@@ -2544,7 +2715,7 @@ export class MeshView {
           cache.frames[i].dy === dy,
       )
     )
-      return cache.segments;
+      return cache;
     const indices = new Map<number, number>();
     displayed.forEach(({ region }, i) =>
       region.groups.forEach((g) => indices.set(g, i)),
@@ -2559,6 +2730,7 @@ export class MeshView {
       merged.set(key, (merged.get(key) ?? 0) + count);
     }
     const segments: number[] = [];
+    const pairs: number[] = [];
     for (const [key, count] of merged) {
       const a = displayed[Math.floor(key / stride)],
         b = displayed[key % stride];
@@ -2571,6 +2743,7 @@ export class MeshView {
       if (start === undefined || reverse === undefined) continue;
       const end = 1 - reverse;
       if (start >= end) continue;
+      pairs.push(key);
       segments.push(
         x + dx * start,
         y + dy * start,
@@ -2579,8 +2752,13 @@ export class MeshView {
         count,
       );
     }
-    this.regionLinks = { links, frames: displayed, segments };
-    return segments;
+    return (this.regionLinks = {
+      links,
+      frames: displayed,
+      segments,
+      pairs,
+      indices,
+    });
   }
 
   private drawOverview(

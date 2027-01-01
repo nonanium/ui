@@ -59,6 +59,7 @@ export {
   type MeshGraphHandle,
   type MeshGraphProps,
   type MeshInspection,
+  type MeshLine,
   type MeshNode,
   type MeshNodeData,
   type MeshSnapshot,
