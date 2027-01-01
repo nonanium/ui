@@ -1,6 +1,7 @@
 import type { CanvasStore } from "../store.js";
 import type { CanvasEdge, CanvasNode, Point, Viewport } from "../types.js";
 import { drawGlow, drawRadar, MeshArtwork } from "./art.js";
+import { MeshAtlas, type MeshOverview } from "./atlas.js";
 import { detectMeshCommunities } from "./communities.js";
 import type { MeshEngine } from "./engine.js";
 import { meshNeighborhoods, meshNeighborhoodLinks } from "./neighborhoods.js";
@@ -10,6 +11,7 @@ import {
   CommunityRegions,
   regionExit,
   type Region,
+  type RegionFrame,
 } from "./regions.js";
 import {
   meshHash,
@@ -114,6 +116,9 @@ export type MeshViewOptions = {
   resolution: number;
   // Off to group communities by each node's `community` instead of detecting them.
   detectCommunities: boolean;
+  // How the given communities relate; ignored while communities are detected.
+  overview?: MeshOverview;
+  overviewLinks: boolean;
   colorBy: "category" | "community" | "uniform";
   decorations: MeshDecorations;
   frozen: boolean;
@@ -293,7 +298,7 @@ type Drag = {
   start: Point;
   offset: Point;
   moved: boolean;
-} & ({ index: number } | { region: Region });
+} & ({ index: number } | { region: Region; viewport: Viewport });
 
 // Imperative renderer: positions stay out of React and draw straight to a 2D canvas.
 export class MeshView {
@@ -346,6 +351,10 @@ export class MeshView {
   private hoveredRegion = -1;
   private members: number[][] = [];
   private communities = new CommunityRegions();
+  private atlas: MeshAtlas | null = null;
+  // Outlines around each region's communities, and the communities themselves, for the current frame.
+  private territories: RegionFrame[] = [];
+  private places: RegionFrame[] = [];
   private neighborhoods: ReturnType<typeof meshNeighborhoods> | null = null;
   private neighborhoodLinks: ReturnType<typeof meshNeighborhoodLinks> | null =
     null;
@@ -375,7 +384,7 @@ export class MeshView {
   >();
   private regionLinks: {
     links: CommunityRegions["links"];
-    frames: { region: Region; dx: number; dy: number }[];
+    frames: RegionFrame[];
     segments: number[];
     pairs: number[];
     indices: Map<number, number>;
@@ -546,6 +555,10 @@ export class MeshView {
         this.place(snapshot, undefined, undefined, true);
       } else this.place(null, pending?.before, regroup ? 0.5 : undefined);
     } else {
+      if (!regroup && old.overview !== options.overview) {
+        this.chart();
+        if (!this.pending) this.engine.setRelations(this.atlas?.relations);
+      }
       if (regroup) this.build(this.nodes, this.edges);
       if (!this.pending && old.layout !== options.layout)
         this.engine.setLayout(options.layout, 0.4);
@@ -777,15 +790,27 @@ export class MeshView {
       );
 
     if (!overview && !this.linksRegions(zoom)) return lines;
-    const { segments, pairs, indices } = this.regionLinkSegments();
-    const stride = this.communities.displayed.length;
+    if (this.atlas && !this.options.overviewLinks) return lines;
+    const { segments, pairs, indices, frames } = this.regionLinkSegments();
+    const stride = frames.length;
     const between = new Map<number, MeshEdge[]>(pairs.map((key) => [key, []]));
     edges.forEach((edge, k) => {
       if (!visible(k)) return;
-      const i = indices.get(group[es[k]]),
-        j = indices.get(group[et[k]]);
-      if (i === undefined || j === undefined || i === j) return;
-      between.get(Math.min(i, j) * stride + Math.max(i, j))?.push(edge);
+      const ga = group[es[k]],
+        gb = group[et[k]];
+      const find = (a?: number, b?: number) =>
+        a === undefined || b === undefined || a === b
+          ? undefined
+          : between.get(Math.min(a, b) * stride + Math.max(a, b));
+      const represented =
+        find(indices.get(ga), indices.get(gb)) ??
+        (this.atlas && ga >= 0 && gb >= 0
+          ? find(
+              indices.get(this.atlas.territoryOf(ga)),
+              indices.get(this.atlas.territoryOf(gb)),
+            )
+          : undefined);
+      represented?.push(edge);
     });
     pairs.forEach((key, i) => {
       const p = i * 5,
@@ -826,8 +851,10 @@ export class MeshView {
       built.communities === communities &&
       built.resolution === resolution &&
       built.detect === detectCommunities
-    )
+    ) {
+      this.chart();
       return void this.derive();
+    }
     this.built = {
       nodes,
       edges,
@@ -892,6 +919,21 @@ export class MeshView {
     this.rebuildNeighborhoods();
     this.derive();
     this.nameGroups();
+    this.chart();
+  }
+
+  // Resolves the given overview for the current communities.
+  private chart() {
+    const { overview, communities, detectCommunities } = this.options;
+    this.territories = [];
+    this.regionLinks = null;
+    this.atlas =
+      overview && communities && !detectCommunities && this.members.length
+        ? new MeshAtlas(
+            overview,
+            this.members.map(([i]) => this.nodes[i]?.data.community),
+          )
+        : null;
   }
 
   private indexEdges(
@@ -1233,6 +1275,7 @@ export class MeshView {
       ),
       layout: options.layout,
       communities: options.communities,
+      relations: this.atlas?.relations,
       preservePositions: !!plan || (!!saved && restore),
       rearrange: scatter,
       keepAlpha: !plan && !fresh && !restore,
@@ -1707,6 +1750,7 @@ export class MeshView {
             y: world.y - (this.engine.groupY[region.groups[0]] ?? 0),
           },
           moved: false,
+          viewport: this.store.getState().viewport,
         };
         this.root.setPointerCapture(event.pointerId);
         if (this.canDragRegion(region)) this.root.style.cursor = "grabbing";
@@ -1796,7 +1840,18 @@ export class MeshView {
       return;
     const world = this.store.screenToWorld(point);
     if ("region" in drag) {
-      if (!this.canDragRegion(drag.region)) return;
+      if (!this.canDragRegion(drag.region)) {
+        // Regions fill most of a distant map, so dragging one moves the view.
+        if (drag.region.territory === undefined) return;
+        drag.moved = true;
+        const { viewport } = drag;
+        this.store.setViewport({
+          zoom: viewport.zoom,
+          x: viewport.x + point.x - drag.start.x,
+          y: viewport.y + point.y - drag.start.y,
+        });
+        return;
+      }
       const start = !drag.moved;
       if (start) {
         drag.moved = true;
@@ -1848,7 +1903,8 @@ export class MeshView {
     if (drag.moved) this.flush();
     this.endDrag();
     if ("region" in drag) {
-      if (hit && this.overview)
+      if (hit?.region.main) this.openRegion(hit.region.main);
+      else if (hit && this.overview)
         this.store.centerOn(
           { x: hit.region.shape.x + hit.dx, y: hit.region.shape.y + hit.dy },
           {
@@ -1877,13 +1933,32 @@ export class MeshView {
     if (this.root.hasPointerCapture(drag.pointer))
       this.root.releasePointerCapture(drag.pointer);
     if (drag.moved) {
-      if ("region" in drag) this.engine.releaseGroup();
-      else {
+      if ("region" in drag) {
+        if (this.canDragRegion(drag.region)) this.engine.releaseGroup();
+      } else {
         this.engine.release(drag.index);
         this.store.setDragging([]);
       }
     }
     this.invalidate();
+  }
+
+  // Zooms in until the region fills the view and its communities can be told apart.
+  private openRegion({ left, right, top, bottom }: Region["shape"]) {
+    const { width, height } = this.store.getState().size;
+    this.store.centerOn(
+      { x: (left + right) / 2, y: (top + bottom) / 2 },
+      {
+        zoom: Math.min(
+          1,
+          Math.max(
+            0.9 * Math.min(width / (right - left), height / (bottom - top)),
+            this.atlas?.detailZoom() ?? 0,
+          ),
+        ),
+        animate: true,
+      },
+    );
   }
 
   private canDragRegion(region: Region) {
@@ -1914,9 +1989,13 @@ export class MeshView {
     this.invalidate();
   }
 
-  // One line stands for all edges between two communities until the map is close.
+  // One line stands for all edges between two communities, without an overview only until the map is close.
   private linksRegions(zoom: number) {
-    return this.options.communities && !this.options.focus && zoom < 1.15;
+    return (
+      this.options.communities &&
+      !this.options.focus &&
+      (!!this.atlas || zoom < 1.15)
+    );
   }
 
   private overviewAt(zoom: number) {
@@ -1997,12 +2076,13 @@ export class MeshView {
     this.overview =
       this.overviewAt(zoom) && !(this.drag && "index" in this.drag);
     engine.simplify(this.overview);
-    const far =
+    // Given regions replace the blobs that nearby communities otherwise merge into.
+    const regions = !!this.atlas?.hasRegions;
+    let far =
       options.communities &&
       this.overview &&
+      !regions &&
       zoom < (this.far ? GROUPS_EXIT : GROUPS_ENTER);
-    if (far !== this.far) this.communities.resetPairs();
-    this.far = far;
     ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * vx, dpr * vy);
     ctx.lineCap = "round";
     const frame = options.onDraw && this.drawFrame(zoom, state.viewport);
@@ -2016,8 +2096,28 @@ export class MeshView {
         this.overview,
       );
     else if (this.communities.displayed.length) this.communities.displayed = [];
+    this.places = this.communities.displayed;
+    this.territories = [];
+    if (this.atlas && regions && !options.focus) {
+      const width = this.atlas.communityWidth(this.places, engine.geometry);
+      far = this.overview && this.atlas.farAt(zoom, width, this.far);
+      const { alone, territories } = this.atlas.outlines(
+        this.places,
+        options.layout.communityGap,
+        engine,
+        now,
+      );
+      this.territories = territories;
+      if (far) this.communities.displayed = [...territories, ...alone];
+      if (this.atlas.stale) this.invalidate();
+    }
+    if (far !== this.far) this.communities.resetPairs();
+    this.far = far;
     if (this.overview)
       return this.drawOverview(dpr, zoom, vx, vy, width, height, frame);
+    const linked = this.linksRegions(zoom);
+    if (linked && this.atlas) this.drawAtlasLinks(zoom);
+    this.drawTerritories(zoom);
     this.drawRegions(
       zoom,
       false,
@@ -2026,8 +2126,7 @@ export class MeshView {
       (width - vx) / zoom,
       (height - vy) / zoom,
     );
-    const linked = this.linksRegions(zoom);
-    if (linked) this.drawRegionLinks(zoom, true);
+    if (linked && !this.atlas) this.drawRegionLinks(zoom, true);
 
     const margin = 40 / zoom;
     const left = -vx / zoom - margin;
@@ -2149,8 +2248,7 @@ export class MeshView {
         this.group[b] >= 0 &&
         this.group[a] !== this.group[b] &&
         !revealed &&
-        !picked[a] &&
-        !picked[b]
+        (this.atlas || (!picked[a] && !picked[b]))
       )
         continue;
       this.drawnEdges.push(k);
@@ -2521,6 +2619,109 @@ export class MeshView {
     };
   }
 
+  // The region whose outline the pointer is on, while it is drawn.
+  private hotRegion() {
+    const group =
+      this.drag && "region" in this.drag
+        ? this.drag.region.groups[0]
+        : this.hoveredRegion;
+    return group < 0
+      ? undefined
+      : this.communities.displayed.find(({ region }) =>
+          region.groups.includes(group),
+        )?.region;
+  }
+
+  // Links run behind communities and regions, so one that passes others on its way doesn't seem to join them.
+  private drawAtlasLinks(zoom: number) {
+    const { ctx } = this;
+    if (!this.options.overviewLinks) return;
+    const { segments, pairs, frames } = this.regionLinkSegments();
+    if (!segments.length) return;
+    const hot = this.hotRegion();
+    const reach = Math.max(200, this.options.layout.communityGap * 4);
+    const layer = (regions: boolean) => {
+      ctx.strokeStyle = this.colors.get(
+        regions ? "var(--foreground)" : "var(--muted-foreground)",
+      );
+      pairs.forEach((key, i) => {
+        const a = frames[Math.floor(key / frames.length)].region,
+          b = frames[key % frames.length].region;
+        if (
+          (a.territory !== undefined && b.territory !== undefined) !== regions
+        )
+          return;
+        const p = i * 5;
+        const strength = segments[p + 4];
+        const touched = !!hot && (a === hot || b === hot);
+        // The farther apart two similar groups ended up, the less their link may cover.
+        const length = Math.hypot(
+          segments[p + 2] - segments[p],
+          segments[p + 3] - segments[p + 1],
+        );
+        const fade = Math.min(1, Math.max(0.3, reach / length));
+        ctx.globalAlpha = touched
+          ? 0.9
+          : (0.2 + 0.45 * strength) * fade * (hot ? 0.45 : 1);
+        ctx.lineWidth = (1 + strength * (regions ? 5 : 2.5)) / zoom;
+        ctx.beginPath();
+        ctx.moveTo(segments[p], segments[p + 1]);
+        ctx.lineTo(segments[p + 2], segments[p + 3]);
+        ctx.stroke();
+      });
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "destination-out";
+      for (const { region, dx, dy } of regions
+        ? this.territories
+        : this.communities.displayed) {
+        ctx.translate(dx, dy);
+        ctx.fill(region.shape.path);
+        ctx.translate(-dx, -dy);
+      }
+      ctx.globalCompositeOperation = "source-over";
+    };
+    layer(true);
+    layer(false);
+  }
+
+  private territoryColor(territory: number) {
+    return this.colors.get(
+      this.options.colorBy === "uniform"
+        ? "var(--muted-foreground)"
+        : this.categoryColor(
+            this.atlas!.labels[territory] ?? this.atlas!.names[territory],
+          ),
+    );
+  }
+
+  // Zoomed out, regions are the map's content; closer up they only back their communities.
+  private drawTerritories(zoom: number) {
+    const { ctx, far } = this;
+    for (const { region } of this.territories) {
+      const hot = far && region.groups[0] === this.hoveredRegion;
+      ctx.fillStyle = ctx.strokeStyle = far
+        ? this.territoryColor(region.territory!)
+        : this.colors.get("var(--muted-foreground)");
+      ctx.lineJoin = "round";
+      ctx.globalAlpha = far ? (hot ? 0.3 : 0.18) : 0.09;
+      ctx.fill(region.shape.path);
+      ctx.globalAlpha = far ? (hot ? 0.9 : 0.55) : 0.3;
+      ctx.lineWidth = (far ? 1.5 : 1) / zoom;
+      ctx.stroke(region.shape.path);
+    }
+    if (far) {
+      // Faint communities show what each region is made of.
+      ctx.globalAlpha = 0.16;
+      for (const { region, dx, dy } of this.places) {
+        ctx.fillStyle = this.colors.get("var(--foreground)");
+        ctx.translate(dx, dy);
+        ctx.fill(region.shape.path);
+        ctx.translate(-dx, -dy);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
   private drawRegions(
     zoom: number,
     overview: boolean,
@@ -2532,6 +2733,7 @@ export class MeshView {
     const { ctx } = this;
     for (const { region, dx, dy } of this.communities.displayed) {
       const { shape } = region;
+      if (region.territory !== undefined) continue;
       if (
         shape.right + dx < left ||
         shape.left + dx > right ||
@@ -2702,7 +2904,14 @@ export class MeshView {
 
   // Link segments between displayed regions, reused while regions and offsets are unchanged.
   private regionLinkSegments() {
-    const { displayed, links } = this.communities;
+    const { atlas } = this;
+    // Close up, regions link behind the communities.
+    const displayed = this.far
+      ? this.communities.displayed
+      : [...this.communities.displayed, ...this.territories];
+    const links = atlas
+      ? atlas.visibleLinks(this.far && atlas.hasRegions, this.hotRegion())
+      : this.communities.links;
     const cache = this.regionLinks;
     if (
       cache &&
@@ -2718,7 +2927,11 @@ export class MeshView {
       return cache;
     const indices = new Map<number, number>();
     displayed.forEach(({ region }, i) =>
-      region.groups.forEach((g) => indices.set(g, i)),
+      region.groups.forEach((g) => indices.has(g) || indices.set(g, i)),
+    );
+    displayed.forEach(
+      ({ region: { territory } }, i) =>
+        territory !== undefined && indices.set(-1 - territory, i),
     );
     const stride = displayed.length;
     const merged = new Map<number, number>();
@@ -2727,19 +2940,22 @@ export class MeshView {
         j = indices.get(b);
       if (i === undefined || j === undefined || i === j) continue;
       const key = Math.min(i, j) * stride + Math.max(i, j);
-      merged.set(key, (merged.get(key) ?? 0) + count);
+      const sum = merged.get(key) ?? 0;
+      merged.set(key, atlas ? Math.max(sum, count) : sum + count);
     }
     const segments: number[] = [];
     const pairs: number[] = [];
     for (const [key, count] of merged) {
       const a = displayed[Math.floor(key / stride)],
         b = displayed[key % stride];
-      const x = a.region.shape.x + a.dx,
-        y = a.region.shape.y + a.dy;
-      const dx = b.region.shape.x + b.dx - x,
-        dy = b.region.shape.y + b.dy - y;
-      const start = regionExit(a.region.shape, dx, dy);
-      const reverse = regionExit(b.region.shape, -dx, -dy);
+      const from = a.region.main ?? a.region.shape,
+        to = b.region.main ?? b.region.shape;
+      const x = from.x + a.dx,
+        y = from.y + a.dy;
+      const dx = to.x + b.dx - x,
+        dy = to.y + b.dy - y;
+      const start = regionExit(from, dx, dy);
+      const reverse = regionExit(to, -dx, -dy);
       if (start === undefined || reverse === undefined) continue;
       const end = 1 - reverse;
       if (start >= end) continue;
@@ -2773,6 +2989,7 @@ export class MeshView {
     const { ctx, colors } = this;
     this.drawnCount = 0;
     this.drawnEdges.length = 0;
+    if (this.atlas) this.drawAtlasLinks(zoom);
     if (frame) this.drawOverlay("under", frame);
     ctx.globalAlpha = 0.45;
     ctx.fillStyle = colors.get(mutedNode);
@@ -2785,7 +3002,8 @@ export class MeshView {
       ctx.setLineDash([]);
     }
     ctx.globalAlpha = 1;
-    this.drawRegionLinks(zoom, false);
+    if (!this.atlas) this.drawRegionLinks(zoom, false);
+    this.drawTerritories(zoom);
     this.drawRegions(
       zoom,
       true,
@@ -2799,8 +3017,11 @@ export class MeshView {
     ctx.font = `500 12px ${this.fontFamily()}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
+    this.labelTerritories(zoom, vx, vy, width, height);
+    ctx.font = `500 12px ${this.fontFamily()}`;
     for (const { region, dx, dy } of this.communities.displayed) {
       const { shape } = region;
+      if (region.territory !== undefined) continue;
       const x = (shape.x + dx) * zoom + vx,
         y = (shape.y + dy) * zoom + vy;
       if (x < 0 || x > width || y < 0 || y > height) continue;
@@ -2817,6 +3038,80 @@ export class MeshView {
       }
       ctx.fillStyle = colors.get("var(--muted-foreground)");
       ctx.fillText(String(region.count), x, y + (room ? 8 : 0), space);
+    }
+  }
+
+  // Region names: over the region while it stands for its communities, otherwise above it.
+  private labelTerritories(
+    zoom: number,
+    vx: number,
+    vy: number,
+    width: number,
+    height: number,
+  ) {
+    const { ctx, colors, far } = this;
+    const boxes: { x: number; y: number; w: number; h: number }[] = [];
+    const ordered = this.territories
+      .slice()
+      .sort((a, b) => b.region.count - a.region.count);
+    for (const { region } of ordered) {
+      const main = region.main!;
+      const space = (main.right - main.left) * zoom;
+      const label =
+        this.atlas!.labels[region.territory!] ??
+        `${region.groups.length} communities`;
+      const x = (far ? main.x : region.crown!.x) * zoom + vx;
+      const y = far ? main.y * zoom + vy : region.crown!.y * zoom + vy - 9;
+      const limit = far ? Math.max(64, space * 0.92) : Infinity;
+      // Names shrink to fit their region and past the names of larger ones, and give way if that isn't enough.
+      const set = (size: number) => {
+        ctx.font = `600 ${size}px ${this.fontFamily()}`;
+        const w = Math.min(limit, ctx.measureText(label).width);
+        const h = far ? size * 2.3 : size;
+        const free =
+          x + w / 2 >= 0 &&
+          x - w / 2 <= width &&
+          y + h >= 0 &&
+          y - h <= height &&
+          !boxes.some(
+            (b) =>
+              Math.abs(b.x - x) < (b.w + w) / 2 + 4 &&
+              Math.abs(b.y - y) < (b.h + h) / 2 + 2,
+          );
+        return free ? { x, y, w, h } : null;
+      };
+      let size = far ? Math.min(20, Math.max(12, space / 9)) : 13;
+      ctx.font = `600 ${size}px ${this.fontFamily()}`;
+      size = Math.min(
+        size,
+        Math.max(10.5, (size * limit) / (ctx.measureText(label).width || 1)),
+      );
+      let box = set(size);
+      if (!box && far) box = set((size = 10.5));
+      if (!box) continue;
+      boxes.push(box);
+      const write = (text: string, at: number, color: string) => {
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = colors.get(
+          "color-mix(in srgb, var(--background) 80%, transparent)",
+        );
+        ctx.strokeText(text, x, at, box.w + 1);
+        ctx.fillStyle = colors.get(color);
+        ctx.fillText(text, x, at, box.w + 1);
+      };
+      write(
+        label,
+        far ? y - size * 0.45 : y,
+        far ? "var(--foreground)" : "var(--muted-foreground)",
+      );
+      if (!far) continue;
+      ctx.font = `500 ${Math.max(11, size * 0.65)}px ${this.fontFamily()}`;
+      write(
+        region.count.toLocaleString("en-US"),
+        y + size * 0.65,
+        "var(--muted-foreground)",
+      );
     }
   }
 }

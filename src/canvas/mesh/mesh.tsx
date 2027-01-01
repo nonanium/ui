@@ -27,6 +27,7 @@ import { cn } from "../../lib/utils.js";
 import { Canvas, type CanvasProps } from "../canvas.js";
 import { useCanvasSelector } from "../store.js";
 import type { Point } from "../types.js";
+import type { MeshOverview } from "./atlas.js";
 import { MeshEngine } from "./engine.js";
 import {
   defaultMeshLayout,
@@ -49,6 +50,7 @@ import {
   type MeshViewOptions,
 } from "./view.js";
 
+export type { MeshGroupLink, MeshOverview } from "./atlas.js";
 export {
   meshCategoryColor,
   type MeshDecorations,
@@ -150,6 +152,11 @@ export type MeshGraphProps = Omit<
   defaultResolution?: number;
   // Off to use each node's `community` instead of detecting communities from the links.
   detectCommunities?: boolean;
+  // Links between each node's `community`, and the regions they form: similar ones are placed side by side,
+  // one line stands for all edges between two communities, and zooming out shows regions. Memoise it.
+  overview?: MeshOverview;
+  // Off to hide the links between communities and regions.
+  overviewLinks?: boolean;
   // Dot colour: by category (falling back to group), detected community, or uniform.
   defaultColorBy?: MeshViewOptions["colorBy"];
   // Colour glows, radar charts (from `scores`) and artwork (from `image`) on the most prominent nodes.
@@ -207,6 +214,8 @@ export function MeshGraph({
   onCommunitiesChange,
   defaultResolution = 1,
   detectCommunities = true,
+  overview,
+  overviewLinks = true,
   defaultColorBy = "category",
   decorations,
   frozen: frozenProp,
@@ -272,6 +281,8 @@ export function MeshGraph({
     communities,
     resolution,
     detectCommunities,
+    overview,
+    overviewLinks,
     colorBy,
     decorations: { glow, radar, images },
     frozen:

@@ -24,6 +24,17 @@ export type MeshRuntimeMessage =
   | { type: "ack"; request: number }
   | { type: "error"; message: string };
 
+// How communities relate, by group index: links between similar ones, each one's region or -1, and links between regions.
+export type MeshRelations = {
+  linkA: Int32Array;
+  linkB: Int32Array;
+  linkStrength: Float64Array;
+  region: Int32Array;
+  regionA: Int32Array;
+  regionB: Int32Array;
+  regionStrength: Float64Array;
+};
+
 export type MeshRuntimeScope = {
   postMessage: (message: MeshRuntimeMessage, transfer?: Transferable[]) => void;
   onmessage: ((event: { data: any }) => void) | null;
@@ -64,6 +75,7 @@ export function meshRuntime(
     gravityScale: number;
     bodies: Body[];
     bundles: { a: Body; b: Body; strength: number }[];
+    relations?: MeshRelations;
     // Whether any community docks beside another.
     docking: boolean;
     // Songs of small communities left free in the open, which links to other communities don't pull.
@@ -1324,7 +1336,11 @@ export function meshRuntime(
             measureBody(s, b);
           }
       }
-      if (spread) repelBodies(s, alpha, true);
+      if (spread) {
+        repelBodies(s, alpha, true);
+        if (!tidying) attractBodies(s, alpha);
+        pushSongs(s);
+      }
       holdDocks(s);
     }
     if (s.bodies.length > 1 && interactive && draggedNode < 0) {
@@ -1718,6 +1734,8 @@ export function meshRuntime(
   }
 
   let groupCount = 0;
+  // True when communities relate differently than when they were last grouped.
+  let regrouped = false;
   const gap = (s: State) => Math.max(12, s.layout.communityGap);
 
   function buildBodies(s: State) {
@@ -1744,6 +1762,16 @@ export function meshRuntime(
     if (!s.bodies.length) return;
     const groups = s.bodies.length;
     const affinity = groupAffinity(s, s.group, groups);
+    const { relations } = s;
+    relations?.linkStrength.forEach((strength, k) => {
+      const a = relations.linkA[k],
+        b = relations.linkB[k];
+      const key = Math.min(a, b) * groups + Math.max(a, b);
+      affinity.set(key, Math.max(affinity.get(key) ?? 0, strength));
+    });
+    const region = (g: number) => relations?.region[g] ?? -1;
+    const apart = (a: number, b: number) =>
+      region(a) >= 0 && region(b) >= 0 && region(a) !== region(b);
     const best = new Float64Array(groups);
     const next = new Float64Array(groups);
     for (const [key, strength] of affinity) {
@@ -1755,13 +1783,15 @@ export function meshRuntime(
       ]) {
         const body = s.bodies[from];
         if (!small(body) || small(s.bodies[to])) continue;
-        if (strength > best[from]) {
+        // A small community stays in its own region when a larger one there is similar at all.
+        const fit = strength + (apart(from, to) ? 0 : 1);
+        if (fit > best[from]) {
           next[from] = best[from];
           body.lean = body.dock;
-          best[from] = strength;
+          best[from] = fit;
           body.dock = to;
-        } else if (strength > next[from]) {
-          next[from] = strength;
+        } else if (fit > next[from]) {
+          next[from] = fit;
           body.lean = to;
         }
       }
@@ -1771,6 +1801,8 @@ export function meshRuntime(
     dockStrays(s);
     // Docked communities are placed beside their dock, so no link pulls them or weighs down their dock.
     for (const [key, strength] of affinity) {
+      // Regions keep their distance, so their communities only draw together within one.
+      if (apart(Math.floor(key / groups), key % groups)) continue;
       const a = s.bodies[Math.floor(key / groups)],
         b = s.bodies[key % groups];
       if (!strength || a.dock >= 0 || b.dock >= 0) continue;
@@ -1904,14 +1936,8 @@ export function meshRuntime(
   function repelBodies(s: State, alpha: number, live = false) {
     const charge = (s.layout.repulsion / 95) * alpha;
     if (!(charge > 0) || s.bodies.length < 2) return;
-    // Pushing a community that is only partly awake would tear those songs out of it.
-    const awake = (body: Body) =>
-      !s.active ||
-      (tidying
-        ? body.members.every((i) => s.active![i])
-        : body.members.some((i) => s.active![i]));
     const ordered = s.bodies.filter(
-      (body) => body.members.length && body.dock < 0 && awake(body),
+      (body) => body.members.length && body.dock < 0 && awake(s, body),
     );
     if (ordered.length < 2) return;
     const repelPair = (a: Body, b: Body) => {
@@ -1961,14 +1987,25 @@ export function meshRuntime(
       for (let j = i + 1; j < ordered.length && start(ordered[j]) < end; j++)
         repelPair(a, ordered[j]);
     }
-    if (!live) return;
-    for (const body of ordered) {
+  }
+
+  // Pushing a community that is only partly awake would tear those songs out of it.
+  const awake = (s: State, body: Body) =>
+    !s.active ||
+    (tidying
+      ? body.members.every((i) => s.active![i])
+      : body.members.some((i) => s.active![i]));
+
+  // Passes the forces between communities on to their songs while the map moves.
+  function pushSongs(s: State) {
+    for (const body of s.bodies) {
       if (!body.fx && !body.fy) continue;
-      for (const i of body.members) {
-        if (s.pinned[i] || s.hold[i]) continue;
-        s.vx[i] += body.fx;
-        s.vy[i] += body.fy;
-      }
+      if (awake(s, body))
+        for (const i of body.members) {
+          if (s.pinned[i] || s.hold[i]) continue;
+          s.vx[i] += body.fx;
+          s.vy[i] += body.fy;
+        }
       body.fx = body.fy = 0;
     }
   }
@@ -1980,6 +2017,8 @@ export function meshRuntime(
     const spacing = gap(s) + Math.max(20, s.layout.bridgeLength * 0.25);
     for (const { a, b, strength } of s.bundles) {
       if (!pull) break;
+      // A sleeping community isn't measured.
+      if (s.active && !(awake(s, a) && awake(s, b))) continue;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const length = Math.hypot(dx, dy);
@@ -2339,7 +2378,284 @@ export function meshRuntime(
     for (const k of order) revealQueue.push(list[k]);
   }
 
-  // Group centres: a spiral for communities, otherwise islands pulled together by their connectors.
+  // Places circles so that linked ones end up side by side. They slide through each other before growing
+  // to full size, so where they start doesn't matter; a given start is only corrected.
+  function* packCircles(
+    r: number[],
+    links: { a: number; b: number; strength: number }[],
+    space: number,
+    start?: { x: Float64Array; y: Float64Array },
+  ): Generator<void, { x: Float64Array; y: Float64Array }> {
+    const n = r.length;
+    const x = start?.x ?? new Float64Array(n),
+      y = start?.y ?? new Float64Array(n);
+    if (n < 2) return { x: x.fill(0), y: y.fill(0) };
+    const size = Math.sqrt(
+      r.reduce((sum, value) => sum + (value + space / 2) ** 2, 0) / n,
+    );
+    if (!start)
+      for (let i = 0; i < n; i++) {
+        x[i] = Math.cos(i * GOLDEN) * size * 1.75 * Math.sqrt(i + 0.5);
+        y[i] = Math.sin(i * GOLDEN) * size * 1.75 * Math.sqrt(i + 0.5);
+      }
+    const weight = new Float64Array(n);
+    for (const { a, b, strength } of links) {
+      weight[a] += strength;
+      weight[b] += strength;
+    }
+    const dx = new Float64Array(n),
+      dy = new Float64Array(n);
+    // Every step compares all pairs, so thousands of circles get fewer steps.
+    const steps = Math.round(
+      Math.max(60, Math.min(start ? 90 : 300, 8e7 / (n * n))),
+    );
+    let began = now();
+    for (let t = 0; t < steps; t++) {
+      const progress = t / steps;
+      const alpha = (1 - progress) * (start ? 0.3 : 1);
+      // Without links any order will do, so the circles only close up.
+      const grown =
+        start || !links.length
+          ? 1
+          : Math.min(1, Math.max(0, progress - 0.25) / 0.4);
+      dx.fill(0);
+      dy.fill(0);
+      for (const { a, b, strength } of links) {
+        const ex = x[b] - x[a],
+          ey = y[b] - y[a];
+        const d = Math.hypot(ex, ey) || 1e-3;
+        const excess = d - (r[a] + r[b] + space) * (1.3 - 0.3 * strength);
+        if (excess <= 0) continue;
+        const f = (excess / d) * strength * alpha * 0.45;
+        dx[a] += (ex * f) / weight[a];
+        dy[a] += (ey * f) / weight[a];
+        dx[b] -= (ex * f) / weight[b];
+        dy[b] -= (ey * f) / weight[b];
+      }
+      const spread = (1 - grown) * alpha * size * size * 0.35;
+      for (let a = 0; a < n; a++)
+        for (let b = a + 1; b < n; b++) {
+          let ex = x[b] - x[a];
+          const ey = y[b] - y[a];
+          if (!ex && !ey) ex = 1e-3;
+          const d2 = ex * ex + ey * ey;
+          const reach = (r[a] + r[b] + space) * grown;
+          const overlap = d2 < reach * reach;
+          if (!spread && !overlap) continue;
+          const d = Math.sqrt(d2);
+          let f = spread / Math.max(d2, size * size * 0.05);
+          if (overlap) f += ((reach - d) / d) * 0.8;
+          // The smaller circle gives way.
+          const share = (r[b] * r[b]) / (r[a] * r[a] + r[b] * r[b] || 1);
+          dx[a] -= ex * f * share;
+          dy[a] -= ey * f * share;
+          dx[b] += ex * f * (1 - share);
+          dy[b] += ey * f * (1 - share);
+        }
+      for (let i = 0; i < n; i++) {
+        const length = Math.hypot(dx[i], dy[i]);
+        const limit = length > size ? size / length : 1;
+        // A steady pull to the middle keeps the group round and dense; only the last steps let it settle.
+        const away = Math.hypot(x[i], y[i]) || 1;
+        const inward =
+          Math.min(0.06 * away, size * 0.15) * Math.min(1, (1 - progress) * 5);
+        x[i] += dx[i] * limit - (x[i] / away) * inward;
+        y[i] += dy[i] * limit - (y[i] / away) * inward;
+      }
+      if (now() - began >= 4) {
+        yield;
+        began = now();
+      }
+    }
+    // Centre on the area, which the caller's enclosing circle is measured from.
+    let sx = 0,
+      sy = 0,
+      area = 0;
+    for (let i = 0; i < n; i++) {
+      sx += x[i] * r[i] * r[i];
+      sy += y[i] * r[i] * r[i];
+      area += r[i] * r[i];
+    }
+    for (let i = 0; i < n; i++) {
+      x[i] -= sx / (area || 1);
+      y[i] -= sy / (area || 1);
+    }
+    return { x, y };
+  }
+
+  // Regions are rarely round, so moves each one whole towards the middle until its communities are
+  // `space` away from the next region's.
+  function* closeRegions(
+    at: { x: Float64Array; y: Float64Array },
+    parts: { x: Float64Array; y: Float64Array }[],
+    sizes: number[][],
+    reach: number[],
+    space: number,
+  ) {
+    const n = reach.length;
+    const mass = sizes.map((list) => list.reduce((sum, r) => sum + r * r, 0));
+    const step = Math.max(...reach) * 0.05;
+    const steps = 160;
+    let began = now();
+    for (let t = 0; t < steps; t++) {
+      // The last third only separates.
+      const pull = step * Math.min(1, (0.7 - t / steps) * 3);
+      for (let k = 0; k < n && pull > 0; k++) {
+        const away = Math.hypot(at.x[k], at.y[k]) || 1;
+        const move = Math.min(away * 0.1, pull) / away;
+        at.x[k] -= at.x[k] * move;
+        at.y[k] -= at.y[k] * move;
+      }
+      for (let a = 0; a < n; a++)
+        for (let b = a + 1; b < n; b++) {
+          const ox = at.x[b] - at.x[a],
+            oy = at.y[b] - at.y[a];
+          if (Math.hypot(ox, oy) >= reach[a] + reach[b] + space) continue;
+          let deepest = 0,
+            ux = 0,
+            uy = 0;
+          for (let i = 0; i < sizes[a].length; i++) {
+            const ax = ox - parts[a].x[i],
+              ay = oy - parts[a].y[i];
+            const near = reach[b] + sizes[a][i] + space;
+            if (ax * ax + ay * ay >= near * near) continue;
+            for (let j = 0; j < sizes[b].length; j++) {
+              const dx = ax + parts[b].x[j],
+                dy = ay + parts[b].y[j];
+              const d = Math.hypot(dx, dy) || 1e-3;
+              const overlap = sizes[a][i] + sizes[b][j] + space - d;
+              if (overlap <= deepest) continue;
+              deepest = overlap;
+              ux = dx / d;
+              uy = dy / d;
+            }
+          }
+          if (!deepest) continue;
+          const share = mass[b] / (mass[a] + mass[b] || 1);
+          at.x[a] -= ux * deepest * share;
+          at.y[a] -= uy * deepest * share;
+          at.x[b] += ux * deepest * (1 - share);
+          at.y[b] += uy * deepest * (1 - share);
+        }
+      if (now() - began >= 4) {
+        yield;
+        began = now();
+      }
+    }
+  }
+
+  // Similar communities side by side within their region, and similar regions side by side.
+  function* placeCommunities(
+    s: State,
+    extent: Float64Array,
+    groups: number,
+    start?: { cx: Float64Array; cy: Float64Array },
+  ) {
+    const cx = new Float64Array(groups);
+    const cy = new Float64Array(groups);
+    const { relations } = s;
+    const r = Array.from(
+      { length: groupCount },
+      (_, g) => extent[g] + outlinePadding,
+    );
+    const docked: number[] = [];
+    const ring = new Float64Array(groupCount);
+    const regions = new Map<number, number[]>();
+    const together = !relations?.region.some((region) => region >= 0);
+    s.bodies.forEach((body, g) => {
+      if (!body.members.length) return;
+      if (body.dock >= 0) {
+        docked.push(g);
+        ring[body.dock] = Math.max(ring[body.dock], 2 * r[g] + dockGap(s));
+        return;
+      }
+      // A community outside every region stands on its own.
+      const region = together ? 0 : relations!.region[g];
+      const key = region >= 0 ? region : -1 - g;
+      const list = regions.get(key);
+      if (list) list.push(g);
+      else regions.set(key, [g]);
+    });
+    const keys = [...regions.keys()];
+    const unit = new Map(keys.map((key, k) => [key, k]));
+    const local = new Int32Array(groupCount).fill(-1);
+    const home = new Int32Array(groupCount).fill(-1);
+    for (const [key, list] of regions)
+      list.forEach((g, k) => {
+        local[g] = k;
+        home[g] = unit.get(key)!;
+      });
+    const inner: { a: number; b: number; strength: number }[][] = keys.map(
+      () => [],
+    );
+    const index = new Map(s.bodies.map((body, g) => [body, g]));
+    for (const { a, b, strength } of s.bundles) {
+      const ga = index.get(a)!,
+        gb = index.get(b)!;
+      if (home[ga] >= 0 && home[ga] === home[gb])
+        inner[home[ga]].push({ a: local[ga], b: local[gb], strength });
+    }
+    const placed: { x: Float64Array; y: Float64Array }[] = [];
+    const sizes: number[][] = [];
+    const reach: number[] = [];
+    const from = start && {
+      x: new Float64Array(keys.length),
+      y: new Float64Array(keys.length),
+    };
+    for (let k = 0; k < keys.length; k++) {
+      const list = regions.get(keys[k])!;
+      let origin: { x: Float64Array; y: Float64Array } | undefined;
+      if (start) {
+        for (const g of list) {
+          from!.x[k] += start.cx[g] / list.length;
+          from!.y[k] += start.cy[g] / list.length;
+        }
+        origin = {
+          x: Float64Array.from(list, (g) => start.cx[g] - from!.x[k]),
+          y: Float64Array.from(list, (g) => start.cy[g] - from!.y[k]),
+        };
+      }
+      const size = list.map((g) => r[g] + ring[g]);
+      const at = yield* packCircles(size, inner[k], gap(s), origin);
+      placed.push(at);
+      sizes.push(size);
+      reach.push(
+        list.reduce(
+          (most, _, i) =>
+            Math.max(most, Math.hypot(at.x[i], at.y[i]) + size[i]),
+          0,
+        ),
+      );
+    }
+    const outer: { a: number; b: number; strength: number }[] = [];
+    relations?.regionStrength.forEach((strength, k) => {
+      const a = unit.get(relations.regionA[k]),
+        b = unit.get(relations.regionB[k]);
+      if (a !== undefined && b !== undefined) outer.push({ a, b, strength });
+    });
+    const at = yield* packCircles(reach, outer, gap(s) * 2, from);
+    if (!together) {
+      // Regions stand apart by more than their communities, also on a large map seen from afar.
+      const size = reach.reduce((sum, r) => sum + r, 0) / reach.length;
+      yield* closeRegions(at, placed, sizes, reach, gap(s) * 1.5 + size * 0.12);
+    }
+    keys.forEach((key, k) =>
+      regions.get(key)!.forEach((g, i) => {
+        cx[g] = at.x[k] + placed[k].x[i];
+        cy[g] = at.y[k] + placed[k].y[i];
+      }),
+    );
+    // Shown beside their host until every outline is known.
+    docked.forEach((g, k) => {
+      const host = s.bodies[g].dock;
+      const d = r[host] + r[g] + dockGap(s);
+      cx[g] = cx[host] + Math.cos(k * GOLDEN) * d;
+      cy[g] = cy[host] + Math.sin(k * GOLDEN) * d;
+    });
+    return { cx, cy };
+  }
+
+  // Group centres: communities by similarity, otherwise islands pulled together by their connectors.
   function* placeCentres(
     s: State,
     extent: Float64Array,
@@ -2358,20 +2674,7 @@ export function meshRuntime(
         // A rough first pass shows groups sooner; the warm pass after solving refines it.
         start ? 0.035 : 0.15,
       );
-    const cx = new Float64Array(groups);
-    const cy = new Float64Array(groups);
-    const spacing = Math.sqrt(
-      extent
-        .subarray(0, groupCount)
-        .reduce((sum, r) => sum + (r + gap(s) / 2) ** 2, 0) /
-        Math.max(1, groupCount),
-    );
-    for (let g = 0; g < groupCount; g++) {
-      const d = spacing * 1.75 * Math.sqrt(g + 0.5);
-      cx[g] = Math.cos(g * GOLDEN) * d;
-      cy[g] = Math.sin(g * GOLDEN) * d;
-    }
-    return { cx, cy };
+    return yield* placeCommunities(s, extent, groups, start);
   }
 
   // Deterministic golden-angle scatter, or for large graphs each group solved alone and shown at
@@ -2917,6 +3220,7 @@ export function meshRuntime(
     });
     s.alpha = full.alpha;
     s.alphaTarget = full.alphaTarget;
+    s.relations = full.relations;
     buildBodies(s);
     full.bodies.forEach((body, g) => {
       s.bodies[g].tx = body.tx;
@@ -3465,6 +3769,8 @@ export function meshRuntime(
         s.lrank = data.lrank;
         s.lback = data.lback;
         s.communities = data.communities;
+        s.relations = data.relations;
+        regrouped = false;
         groupCount = data.groupNames.length;
         draggedNode = -1;
         drag = undefined;
@@ -3543,6 +3849,10 @@ export function meshRuntime(
         if (!interactive) state.active = null;
         state.alpha = Math.max(state.alpha, data.reheat);
         wake();
+        break;
+      case "relations":
+        state.relations = data.relations;
+        regrouped = true;
         break;
       case "radius":
         dropSkeleton();
@@ -3705,6 +4015,15 @@ export function meshRuntime(
         state.alphaTarget = 0;
         interactive = stillDragging = false;
         revealQueue = [];
+        if (regrouped) {
+          const { bodies } = state;
+          buildBodies(state);
+          state.bodies.forEach((body, g) => {
+            body.tx = bodies[g].tx;
+            body.ty = bodies[g].ty;
+          });
+          regrouped = false;
+        }
         placement = rearrange(state);
         state.active = null;
         wake();

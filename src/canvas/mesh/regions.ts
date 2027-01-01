@@ -262,7 +262,10 @@ function outline(shape: RegionShape, padding: number): Ring {
   return ring;
 }
 
-function pressedShape(shape: RegionShape, contours: MultiPolygon): RegionShape {
+export function pressedShape(
+  shape: RegionShape,
+  contours: MultiPolygon,
+): RegionShape {
   const path = new Path2D();
   for (const polygon of contours)
     for (const ring of polygon) {
@@ -273,7 +276,7 @@ function pressedShape(shape: RegionShape, contours: MultiPolygon): RegionShape {
   return { ...shape, path, contours };
 }
 
-function ringArea(ring: Ring) {
+export function ringArea(ring: Ring) {
   const [x, y] = ring[0];
   let area = 0;
   for (let i = 1; i < ring.length; i++) {
@@ -471,9 +474,14 @@ export type Region = {
   x: number;
   y: number;
   radar?: number[];
+  // Set for a region of several communities, with the largest piece of its outline.
+  territory?: number;
+  main?: RegionShape;
+  // Just above its topmost community.
+  crown?: Point;
 };
 
-type RegionFrame = { region: Region; dx: number; dy: number };
+export type RegionFrame = { region: Region; dx: number; dy: number };
 type RegionLink = { a: number; b: number; count: number };
 
 type RegionInput = {
