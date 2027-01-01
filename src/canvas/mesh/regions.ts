@@ -494,6 +494,7 @@ export class CommunityRegions {
   loose: Path2D | null = null;
   // Lines from lone songs to their closest match, for the overview.
   hairs: Path2D | null = null;
+  hairSegments: number[] = [];
   displayed: RegionFrame[] = [];
   private regionGeometry = -1;
   private regions: Region[] = [];
@@ -515,6 +516,8 @@ export class CommunityRegions {
     if (topology) {
       this.links = null;
       this.displayed = [];
+      this.hairs = null;
+      this.hairSegments.length = 0;
       this.resetPairs();
     }
   }
@@ -640,6 +643,7 @@ export class CommunityRegions {
           }
         });
       this.hairs = null;
+      this.hairSegments.length = 0;
       if (overview)
         edges.forEach(({ data }, k) => {
           const a = es[k],
@@ -647,6 +651,13 @@ export class CommunityRegions {
           if (data?.kind !== "closest" || data.shown === false) return;
           if (a < 0 || b < 0 || hidden[a] || hidden[b]) return;
           const path = (this.hairs ??= new Path2D());
+          this.hairSegments.push(
+            k,
+            engine.x[a],
+            engine.y[a],
+            engine.x[b],
+            engine.y[b],
+          );
           path.moveTo(engine.x[a], engine.y[a]);
           path.lineTo(engine.x[b], engine.y[b]);
         });

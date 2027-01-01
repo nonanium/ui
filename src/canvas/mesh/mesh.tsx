@@ -40,6 +40,7 @@ import {
   readSavedMesh,
   type MeshEdge,
   type MeshInspection,
+  type MeshLine,
   type MeshNode,
   type MeshDecorations,
   type MeshNodeData,
@@ -53,6 +54,7 @@ export {
   type MeshDecorations,
   type MeshDrawFrame,
   type MeshInspection,
+  type MeshLine,
   type MeshNode,
   type MeshNodeData,
   type MeshSnapshot,
@@ -89,7 +91,13 @@ export type MeshGraphHandle = {
   nodeAt: (clientX: number, clientY: number) => MeshNode | null;
   edgeAt: (clientX: number, clientY: number) => MeshEdge | null;
   // Nodes of the community whose outline is under the point.
-  communityAt: (clientX: number, clientY: number) => MeshNode[] | null;
+  communityAt: (
+    clientX: number,
+    clientY: number,
+    includeMerged?: boolean,
+  ) => MeshNode[] | null;
+  // The lines on screen and the edges each one stands for.
+  lines: () => MeshLine[];
   // Live node centre in world space.
   getNodePosition: (id: string) => Point | null;
   // Redraws, e.g. after data read by `onDraw` changes outside React.
@@ -352,7 +360,9 @@ export function MeshGraph({
         },
       nodeAt: (x, y) => viewRef.current?.nodeAt(x, y) ?? null,
       edgeAt: (x, y) => viewRef.current?.edgeAt(x, y) ?? null,
-      communityAt: (x, y) => viewRef.current?.communityAt(x, y) ?? null,
+      communityAt: (x, y, includeMerged) =>
+        viewRef.current?.communityAt(x, y, includeMerged) ?? null,
+      lines: () => viewRef.current?.lines() ?? [],
       getNodePosition: (id) => viewRef.current?.position(id) ?? null,
       redraw: () => viewRef.current?.invalidate(),
     }),

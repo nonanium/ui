@@ -51,6 +51,8 @@ export type MeshEdgeData = {
   kind?: "mutual" | "backbone" | "closest";
   // Drawn, but ignored by the layout.
   learned?: boolean;
+  // False keeps the edge drawn and in its community, without the layout pulling its ends together.
+  pull?: boolean;
   // False keeps the edge in the layout without drawing it.
   shown?: boolean;
   // 0..1 drawn line weight; defaults to similarity.
@@ -69,6 +71,9 @@ export const meshSimilarity = (data?: MeshEdgeData) =>
   unit(data?.similarity, 0.5);
 export const meshRanking = (data?: MeshEdgeData) =>
   unit(data?.ranking, meshSimilarity(data));
+
+export const meshPulls = (data?: MeshEdgeData) =>
+  !data?.learned && data?.pull !== false;
 
 export const meshWeight = (data?: MeshEdgeData) =>
   unit(data?.weight, meshSimilarity(data));
@@ -95,6 +100,7 @@ export function meshLinkStrength(
   connector: boolean,
   bridge: boolean,
 ) {
+  if (data?.pull === false) return 0;
   // A connector that is a node's only tether keeps a strength floor.
   const score =
     connector && !bridge ? Math.max(meshRanking(data), 0.5) : meshRanking(data);

@@ -1,5 +1,5 @@
 import { detectMeshCommunities } from "./communities.js";
-import { meshRanking, type MeshEdgeData } from "./simulation.js";
+import { meshPulls, meshRanking, type MeshEdgeData } from "./simulation.js";
 
 type Edge = { data?: MeshEdgeData };
 const MIN_NEIGHBORHOOD_COMMUNITY = 16;
@@ -30,7 +30,7 @@ export function meshNeighborhoods(
       g === undefined ||
       g !== group[b] ||
       a === b ||
-      data?.learned ||
+      !meshPulls(data) ||
       members[g].length < MIN_NEIGHBORHOOD_COMMUNITY
     )
       return;
@@ -93,6 +93,7 @@ export function meshNeighborhoods(
               b,
               weight: meshRanking(data),
               backbone: data?.kind === "backbone",
+              pulls: meshPulls(data),
             },
           ]
         : [];
@@ -105,9 +106,9 @@ export function meshNeighborhoods(
     );
   const priority = new Uint8Array(edges.length).fill(255);
   const localDegree = new Uint8Array(group.length);
-  for (const { k, a, b, backbone, weight } of ranked) {
+  for (const { k, a, b, backbone, weight, pulls } of ranked) {
     priority[k] = 0;
-    if (backbone || !weight) continue;
+    if (backbone || !weight || !pulls) continue;
     if (localDegree[a] < 3) {
       localDegree[a]++;
       priority[k]++;
@@ -131,10 +132,7 @@ export function meshNeighborhoodLinks(
     while (parents[i] !== i) i = parents[i] = parents[parents[i]];
     return i;
   };
-  const bridges = new Map<
-    number,
-    { a: number; b: number; count: number; strongest: number }
-  >();
+  const bridges = new Map<number, { a: number; b: number; edges: number[] }>();
   for (const { k, a, b, backbone } of ranked) {
     if (!visible(k)) continue;
     const na = neighborhood[a],
@@ -144,8 +142,8 @@ export function meshNeighborhoodLinks(
         hi = Math.max(na, nb);
       const key = lo * lists.length + hi;
       const bundle = bridges.get(key);
-      if (bundle) bundle.count++;
-      else bridges.set(key, { a: lo, b: hi, count: 1, strongest: k });
+      if (bundle) bundle.edges.push(k);
+      else bridges.set(key, { a: lo, b: hi, edges: [k] });
       continue;
     }
     const ra = root(a),
@@ -164,15 +162,16 @@ export function meshNeighborhoodLinks(
     return i;
   };
   const bundles = [...bridges.values()];
-  const representatives = new Set<number>();
-  for (const { a, b, strongest } of bundles) {
+  // The strongest edge of a bundle stands for all of it up close.
+  const representatives = new Map<number, number[]>();
+  for (const { a, b, edges } of bundles) {
     const ra = island(a),
       rb = island(b);
     if (ra === rb && (bridgeDegree[a] >= 2 || bridgeDegree[b] >= 2)) continue;
     connected[ra] = rb;
     bridgeDegree[a] = Math.min(2, bridgeDegree[a] + 1);
     bridgeDegree[b] = Math.min(2, bridgeDegree[b] + 1);
-    representatives.add(strongest);
+    representatives.set(edges[0], edges);
   }
   return { shown, bundles, representatives };
 }
